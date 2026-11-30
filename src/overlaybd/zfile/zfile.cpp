@@ -65,19 +65,18 @@ const static uint8_t FLAG_VALID_TRUE = 1;
 const static uint8_t FLAG_VALID_CRC_CHECK = 2;
 
 inline uint32_t zfile_crc32c(const void *buf, size_t size, uint32_t seed = 0) {
-    // Photon v0.9.6 checks for CRC instructions, but its large-buffer path also
-    // needs carry-less multiplication. Select the Photon backend once.
-    static const auto compute = [] {
+    // Photon v0.9.6 checks PCLMUL/PMULL for CRC64 only. Its CRC32C
+    // three-way loop also uses that instruction to combine partial checksums.
 #if defined(__x86_64__)
-        if (!__builtin_cpu_supports("pclmul"))
-            return crc32c_sw;
+    const bool has_clmul = __builtin_cpu_supports("pclmul");
 #elif defined(__linux__) && defined(__aarch64__)
-        if (!(getauxval(AT_HWCAP) & HWCAP_PMULL))
-            return crc32c_sw;
+    static const bool has_clmul = getauxval(AT_HWCAP) & HWCAP_PMULL;
+#else
+    constexpr bool has_clmul = true;
 #endif
-        return is_crc32c_hw_available() ? crc32c_hw : crc32c_sw;
-    }();
-    return compute(static_cast<const uint8_t *>(buf), size, seed);
+    if (!has_clmul)
+        return crc32c_sw(static_cast<const uint8_t *>(buf), size, seed);
+    return crc32c_extend(buf, size, seed);
 }
 
 inline uint32_t crc32c_salt(const void *buf, size_t size) {

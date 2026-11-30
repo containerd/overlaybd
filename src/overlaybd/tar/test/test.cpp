@@ -628,12 +628,110 @@ TEST_F(TarTest, tar_header_check) {
     EXPECT_EQ(FILE_SIZE, ret);
 }
 
+// Records what TarFile forwards to the wrapped file.
+class FallocateRecorder : public photon::fs::ForwardFile_Ownership {
+public:
+    FallocateRecorder(photon::fs::IFile *file)
+        : photon::fs::ForwardFile_Ownership(file, true) {
+    }
+    int fallocate(int mode, off_t offset, off_t len) override {
+        last_offset = offset;
+        last_len = len;
+        return 0;
+    }
+    off_t last_offset = -1;
+    off_t last_len = 0;
+};
+
+TEST_F(TarTest, tar_fallocate_whole_file) {
+    const std::string fn = "fallocate.tar";
+    {
+        auto file = fs->open(fn.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(nullptr, file);
+        auto writer = new_tar_file(file, true);
+        ASSERT_NE(nullptr, writer);
+        std::string content(8 * T_BLOCKSIZE, 'f');
+        ASSERT_EQ((ssize_t)content.size(),
+                  writer->pwrite(content.data(), content.size(), 0));
+        delete writer;
+    }
+
+    auto file = fs->open(fn.c_str(), O_RDONLY);
+    ASSERT_NE(nullptr, file);
+    auto recorder = new FallocateRecorder(file);
+    auto tar_file = new_tar_file_adaptor(recorder);
+    ASSERT_NE(nullptr, tar_file);
+    DEFER(delete tar_file);
+
+    // discarding the whole file covers the tar header and is not shifted
+    ASSERT_EQ(0, tar_file->fallocate(0, 0, -1));
+    EXPECT_EQ(0, recorder->last_offset);
+    EXPECT_EQ(-1, recorder->last_len);
+
+    // offsets inside the tar content are still shifted by the header
+    ASSERT_EQ(0, tar_file->fallocate(0, 4096, 512));
+    EXPECT_EQ(4096 + 3 * T_BLOCKSIZE, recorder->last_offset);
+    EXPECT_EQ(512, recorder->last_len);
+}
+
 TEST_F(TarTest, layer_names_unrooted) {
     check_layer_names("");
 }
 
 TEST_F(TarTest, layer_names_rooted) {
     check_layer_names("/");
+}
+
+TEST_F(TarTest, untar_keeps_symlink_targets) {
+    // Symlink targets are opaque strings: `readlink` must return them byte
+    // for byte, whether the target is in the ustar header, a GNU long link,
+    // or a PAX `linkpath` record. Hardlink targets name another entry, so a
+    // hardlink written through an unclean path still resolves.
+    std::string long_target = "version https://git-lfs.github.com/spec/v1/" + std::string(100, 'x') + "/";
+    std::vector<std::pair<std::string, std::string>> links = {
+        {"double_slash", "/usr/share/zoneinfo//UTC"},
+        {"trailing_slash", "../../array_api_compat/"},
+        {"leading_dot", "./node_modules/.bin/tsc"},
+        {"dot_dot_inside", "/opt/a/../b"},
+        {"not_a_path", "version https://git-lfs.github.com/spec/v1"},
+        {"long_target", long_target},
+    };
+    std::string src = workdir + "/symlinks_src";
+    std::string cmd = "rm -rf " + src + " && mkdir -p " + src + " && echo data > " + src + "/file";
+    for (auto &link : links) {
+        cmd += " && ln -s '" + link.second + "' " + src + "/" + link.first;
+    }
+    ASSERT_EQ(0, system(cmd.c_str()));
+    for (auto format : {"gnu", "pax"}) {
+        std::string tarname = std::string("symlinks_") + format + ".tar";
+        // tar records the hardlink's target as `./file`, which only resolves
+        // once cleaned.
+        cmd = "cd " + src + " && ln -f file hardlink && tar --format=" + format + " -cf " + workdir + "/" +
+              tarname + " ./file ./hardlink $(ls | grep -v -e '^file$' -e '^hardlink$')";
+        ASSERT_EQ(0, system(cmd.c_str()));
+        auto tarf = fs->open(tarname.c_str(), O_RDONLY, 0666);
+        ASSERT_NE(nullptr, tarf);
+        DEFER(delete tarf);
+        std::string rootfs = std::string("symlinks_rootfs_") + format;
+        ASSERT_EQ(0, system(("rm -rf " + workdir + "/" + rootfs).c_str()));
+        ASSERT_EQ(0, fs->mkdir(rootfs.c_str(), 0755));
+        auto target = photon::fs::new_subfs(fs, rootfs.c_str(), false);
+        ASSERT_NE(nullptr, target);
+        DEFER(delete target);
+        auto tar = new UnTar(tarf, target, 0);
+        DEFER(delete tar);
+        ASSERT_EQ(0, tar->extract_all());
+        for (auto &link : links) {
+            char buf[512] = {0};
+            auto len = target->readlink(link.first.c_str(), buf, sizeof(buf) - 1);
+            ASSERT_EQ((ssize_t)link.second.size(), len) << format << " " << link.first;
+            EXPECT_EQ(link.second, std::string(buf, len)) << format << " " << link.first;
+        }
+        struct stat file_stat, hardlink_stat;
+        ASSERT_EQ(0, target->lstat("file", &file_stat));
+        ASSERT_EQ(0, target->lstat("hardlink", &hardlink_stat));
+        EXPECT_EQ(file_stat.st_ino, hardlink_stat.st_ino) << format;
+    }
 }
 
 TEST(CleanNameTest, clean_name) {

@@ -29,6 +29,7 @@
 #include "../zfile.cpp"
 #include "../compressor.cpp"
 #include <memory>
+#include <numeric>
 #include <random>
 
 #include <string>
@@ -286,10 +287,35 @@ TEST_F(ZFileTest, ht_check) {
 }
 
 TEST_F(ZFileTest, legacy_crc32c) {
-    // Legacy metadata and data-block checksums for the same 512 bytes.
-    const char data[512] = "123456789";
-    EXPECT_EQ(0x3aed893fU, zfile_crc32c(data, sizeof(data)));
-    EXPECT_EQ(0x1de869e4U, crc32c_salt(data, sizeof(data)));
+    // Pre-Photon checksums for bytes 1, 2, ..., wrapping at 256.
+    const struct {
+        size_t size;
+        uint32_t metadata; // seed 0
+        uint32_t block;    // seed 100007
+    } cases[] = {
+        {0,     0x00000000U, 0x000186a7U},
+        {7,     0x06040eb1U, 0x9eb47cbfU},
+        {8,     0xcaa1ad0bU, 0x6641a25eU},
+        {24,    0x723b27fdU, 0x24a838d0U},
+        {191,   0x6a891454U, 0x181fcee3U},
+        {192,   0x5558e21cU, 0x33f562e4U},
+        {512,   0xf9d4382cU, 0xded1d8f7U},
+        {4096,  0x2b98514dU, 0x33ec3d80U},
+        {65536, 0xeacac3b0U, 0xced5d479U},
+    };
+    constexpr size_t max_size = 64 * 1024;
+    vector<uint8_t> data(max_size + 7);
+    for (size_t offset = 0; offset < 8; ++offset) {
+        auto buf = data.data() + offset;
+        iota(buf, buf + max_size, uint8_t{1});
+        for (const auto &c : cases) {
+            SCOPED_TRACE(::testing::Message() << "offset=" << offset << " size=" << c.size);
+            EXPECT_EQ(c.metadata, zfile_crc32c(buf, c.size));
+            EXPECT_EQ(c.block, crc32c_salt(buf, c.size));
+            EXPECT_EQ(c.metadata, crc32c_sw(buf, c.size, 0));
+            EXPECT_EQ(c.block, crc32c_sw(buf, c.size, NOI_WELL_KNOWN_PRIME));
+        }
+    }
 }
 
 TEST_F(ZFileTest, verify_builder) {
