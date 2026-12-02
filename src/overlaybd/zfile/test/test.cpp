@@ -29,6 +29,7 @@
 #include "../zfile.cpp"
 #include "../compressor.cpp"
 #include <memory>
+#include <numeric>
 #include <random>
 
 #include <string>
@@ -285,22 +286,36 @@ TEST_F(ZFileTest, ht_check) {
     EXPECT_EQ(is_zfile(dst), -1);
 }
 
-TEST_F(ZFileTest, dsa) {
-    const int buf_size = 1024;
-    const int crc_count = 3000;
-    int ret = 0;
-
-    for (auto i = 0; i < crc_count; i++) {
-        void *buf = malloc(buf_size);
-        DEFER(free(buf));
-        uint32_t checksum_dsa = crc32::crc32c(buf, buf_size);
-        uint32_t checksum_sse = crc32::testing::crc32c_fast(buf, buf_size, 0);
-        if (checksum_dsa != checksum_sse) {
-            ret = 1;
+TEST_F(ZFileTest, legacy_crc32c) {
+    // Pre-Photon checksums for bytes 1, 2, ..., wrapping at 256.
+    const struct {
+        size_t size;
+        uint32_t metadata; // seed 0
+        uint32_t block;    // seed 100007
+    } cases[] = {
+        {0,     0x00000000U, 0x000186a7U},
+        {7,     0x06040eb1U, 0x9eb47cbfU},
+        {8,     0xcaa1ad0bU, 0x6641a25eU},
+        {24,    0x723b27fdU, 0x24a838d0U},
+        {191,   0x6a891454U, 0x181fcee3U},
+        {192,   0x5558e21cU, 0x33f562e4U},
+        {512,   0xf9d4382cU, 0xded1d8f7U},
+        {4096,  0x2b98514dU, 0x33ec3d80U},
+        {65536, 0xeacac3b0U, 0xced5d479U},
+    };
+    constexpr size_t max_size = 64 * 1024;
+    vector<uint8_t> data(max_size + 7);
+    for (size_t offset = 0; offset < 8; ++offset) {
+        auto buf = data.data() + offset;
+        iota(buf, buf + max_size, uint8_t{1});
+        for (const auto &c : cases) {
+            SCOPED_TRACE(::testing::Message() << "offset=" << offset << " size=" << c.size);
+            EXPECT_EQ(c.metadata, zfile_crc32c(buf, c.size));
+            EXPECT_EQ(c.block, crc32c_salt(buf, c.size));
+            EXPECT_EQ(c.metadata, crc32c_sw(buf, c.size, 0));
+            EXPECT_EQ(c.block, crc32c_sw(buf, c.size, NOI_WELL_KNOWN_PRIME));
         }
     }
-
-    ASSERT_EQ(ret, 0);
 }
 
 TEST_F(ZFileTest, verify_builder) {
@@ -498,7 +513,7 @@ TEST_F(ZFileTest, index_compression_rejects_bad_metadata_and_payload) {
                 auto ht = (CompressionFile::HeaderTrailer *)data;
                 mutate(*ht);
                 ht->digest = 0;
-                ht->digest = crc32::crc32c(data, sizeof(data));
+                ht->digest = zfile_crc32c(data, sizeof(data));
                 ASSERT_EQ(dst->pwrite(data, sizeof(data), metadata_offset), 512);
                 EXPECT_FALSE(load_jump_table(dst.get(), nullptr, table));
             };
@@ -524,7 +539,7 @@ TEST_F(ZFileTest, index_compression_rejects_bad_metadata_and_payload) {
             reject_metadata("wrong index checksum", [](auto &ht) { ht.index_crc ^= 1; });
             reject_metadata("truncated codec stream with valid CRC", [&](auto &ht) {
                 ht.index_size = 1;
-                ht.index_crc = crc32::crc32c(&first_byte, 1);
+                ht.index_crc = zfile_crc32c(&first_byte, 1);
             });
 
             // Metadata integrity must be checked before using any changed fields.
@@ -568,7 +583,7 @@ TEST_F(ZFileTest, index_compression_rejects_inconsistent_raw_index) {
         // The file claims two blocks but the raw index contains only one entry.
         ht->original_file_size = 8192;
         ht->digest = 0;
-        ht->digest = crc32::crc32c(metadata, sizeof(metadata));
+        ht->digest = zfile_crc32c(metadata, sizeof(metadata));
         ASSERT_EQ(dst->pwrite(metadata, sizeof(metadata), metadata_offset), 512);
         EXPECT_FALSE(load_jump_table(dst.get(), nullptr, table));
     }
