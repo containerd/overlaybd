@@ -105,6 +105,28 @@ public:
     }
 };
 
+// Reads a JSON object from `path`; returns 0 on success.
+int load_json(const std::string &path, Document &doc);
+
+// Writes `doc` to `path`; returns 0 on success.
+int write_json(Document &doc, const std::string &path);
+
+struct DaemonOnly {
+    const char *key;
+};
+
+struct WorkspacePath {
+    const char *key;
+    const char *subdir;
+};
+
+// CLI mode: every option is replaced with boolean false.
+void apply_daemon_only(Document &doc, const DaemonOnly *items, size_t n);
+
+// CLI mode: rewrite each option to <workspace>/<subdir>.
+void apply_workspace_paths(Document &doc, const WorkspacePath *items, size_t n,
+                           const std::string &workspace);
+
 template <class T, typename Enable = void>
 struct is_vector {
     static bool const value = false;

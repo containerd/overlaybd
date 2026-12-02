@@ -30,9 +30,13 @@
 #include <photon/fs/cache/cache.h>
 #include "overlaybd/registryfs/registryfs.h"
 #include "overlaybd/zfile/zfile.h"
+#include "overlaybd/utils/fs_utils.h"
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdlib.h>
+#include <string.h>
 #include <string>
 #include <sys/types.h>
 #include <unistd.h>
@@ -56,6 +60,54 @@ bool create_dir(const std::string &dirname) {
     if (photon::fs::mkdir_recursive(dirname+"/", lfs, 0755)) {
         LOG_ERRNO_RETURN(0, false, "failed to create dir `", dirname);
     }
+    return true;
+}
+
+static std::string self_name() {
+    char buf[PATH_MAX];
+    std::string name = "overlaybd-tool";
+    auto n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        auto slash = ::strrchr(buf, '/');
+        name = slash ? slash + 1 : buf;
+    }
+    for (auto &c : name) {
+        if (!::isalnum((unsigned char)c) && c != '.' && c != '_' && c != '-')
+            c = '_';
+    }
+    return name.empty() ? "overlaybd-tool" : name;
+}
+
+static bool make_workspace(const std::string &base, std::string &workspace, int &workspace_fd) {
+    std::string root_base = base;
+    while (root_base.size() > 1 && root_base.back() == '/')
+        root_base.pop_back();
+    if (mkdir_p(root_base, 0755) != 0)
+        LOG_ERRNO_RETURN(0, false, "cannot create workspace base `", root_base);
+
+    // Resolve the base, not the created workspace: resolving the latter would
+    // let a symlink planted under a shared base redirect cleanup to its target.
+    char resolved[PATH_MAX];
+    if (::realpath(root_base.c_str(), resolved) == nullptr)
+        LOG_ERRNO_RETURN(0, false, "cannot resolve workspace base `", root_base);
+
+    std::string tmpl = std::string(resolved) + "/" + self_name() + "." +
+                       std::to_string(::getpid()) + ".XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if (::mkdtemp(buf.data()) == nullptr)
+        LOG_ERRNO_RETURN(0, false, "cannot create workspace under `", root_base);
+
+    // Keep a handle to the created directory; cleanup walks this descriptor
+    // instead of re-resolving the path.
+    int fd = ::open(buf.data(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        rm_rf(buf.data());
+        LOG_ERRNO_RETURN(0, false, "cannot open workspace `", buf.data());
+    }
+    workspace = buf.data();
+    workspace_fd = fd;
     return true;
 }
 
@@ -255,6 +307,11 @@ int ImageService::read_global_config_and_set() {
     if (!global_conf.ParseJSON(m_config_path)) {
         LOG_ERROR_RETURN(0, -1, "error parse global config json: `", m_config_path);
     }
+    if (cli_mode()) {
+        if (!global_conf.IsObject())
+            LOG_ERROR_RETURN(0, -1, "global config is not a json object: `", m_config_path);
+        ImageConfigNS::apply_cli_mode(global_conf, m_workspace);
+    }
     uint32_t ioengine = global_conf.ioEngine();
     if (ioengine > ImageConfigNS::IOENGINE_IOURING_DIRECT) {
         LOG_ERROR_RETURN(0, -1, "unknown io_engine: `", ioengine);
@@ -266,10 +323,12 @@ int ImageService::read_global_config_and_set() {
             LOG_WARN("empty audit path, ignore audit");
         } else {
             LOG_INFO("set audit_path:`", global_conf.auditPath());
-            default_audit_logger.log_output = new_log_output_file(global_conf.auditPath().c_str(), LOG_SIZE, LOG_NUM);
-            if (!default_audit_logger.log_output) {
-                default_audit_logger.log_output = log_output_null;
+            auto *audit_output = new_log_output_file(global_conf.auditPath().c_str(), LOG_SIZE, LOG_NUM);
+            if (cli_mode()) {
+                m_prev_audit_output = default_audit_logger.log_output;
+                m_audit_output = audit_output;
             }
+            default_audit_logger.log_output = audit_output ? audit_output : log_output_null;
         }
     } else {
         LOG_INFO("audit disabled");
@@ -295,13 +354,24 @@ int ImageService::read_global_config_and_set() {
 
     if (!log_path.empty()) {
         LOG_INFO("set log_path: `, log_size: `, log_num: `", log_path, log_size, log_num);
-        int ret = log_output_file(log_path.c_str(), log_size, log_num);
-        if (ret != 0) {
-            LOG_ERROR_RETURN(0, -1, "log_output_file failed, errno:`", errno);
+        if (cli_mode()) {
+            auto *log_output = new_log_output_file(log_path.c_str(), log_size, log_num);
+            if (log_output == nullptr) {
+                LOG_ERROR_RETURN(0, -1, "log_output_file failed, errno:`", errno);
+            }
+            m_prev_log_output = default_logger.log_output;
+            m_log_output = log_output;
+            default_logger.log_output = log_output;
+        } else {
+            int ret = log_output_file(log_path.c_str(), log_size, log_num);
+            if (ret != 0) {
+                LOG_ERROR_RETURN(0, -1, "log_output_file failed, errno:`", errno);
+            }
         }
     }
     // display in log file
     LOG_INFO("log config: ", VALUE(log_level), VALUE(log_path), VALUE(log_size), VALUE(log_num));
+    m_log_path = log_path;
     return 0;
 }
 
@@ -402,6 +472,21 @@ bool check_accelerate_url(std::string_view a_url) {
 }
 
 int ImageService::init() {
+    return init_impl("", false);
+}
+
+int ImageService::init(const std::string &workspace_base, bool keep_workspace) {
+    if (workspace_base.empty())
+        LOG_ERROR_RETURN(0, -1, "empty workspace base for cli mode");
+    return init_impl(workspace_base, keep_workspace);
+}
+
+int ImageService::init_impl(const std::string &workspace_base, bool keep_workspace) {
+    if (!workspace_base.empty()) {
+        if (!make_workspace(workspace_base, m_workspace, m_workspace_fd))
+            return -1;
+        m_keep_workspace = keep_workspace;
+    }
     if (read_global_config_and_set() < 0) {
         return -1;
     }
@@ -422,6 +507,12 @@ int ImageService::init() {
 
     if (cache_type != "file" && cache_type != "ocf" && cache_type != "download") {
         LOG_ERROR_RETURN(0, -1, "unknown cache type: `", cache_type);
+    }
+    if (cli_mode() && cache_type == "download") {
+        // Photon's download cache keeps `.download` files next to the image
+        // layers; use the full file cache in the workspace instead.
+        LOG_INFO("cache type `download` is not isolated, using `file` cache");
+        cache_type = "file";
     }
     LOG_INFO("cache config: ", VALUE(cache_type), VALUE(cache_dir),
                                VALUE(cache_size_GB), VALUE(refill_size));
@@ -570,7 +661,7 @@ bool ImageService::enable_acceleration() {
 
 ImageFile *ImageService::create_image_file(const char *config_path, const std::string &dev_id) {
     ImageConfigNS::GlobalConfig defaultDlCfg;
-    if (!defaultDlCfg.ParseJSON(m_config_path)) {
+    if (!cli_mode() && !defaultDlCfg.ParseJSON(m_config_path)) {
         LOG_WARN("default download config parse failed, ignore");
     }
     ImageConfigNS::ImageConfig cfg;
@@ -581,8 +672,10 @@ ImageFile *ImageService::create_image_file(const char *config_path, const std::s
         LOG_ERROR_RETURN(EINVAL, nullptr, "invalid image config: `", config_path);
     }
 
-    if (!cfg.HasMember("download") && defaultDlCfg.IsObject() &&
-        defaultDlCfg.HasMember("download")) {
+    if (cli_mode()) {
+        ImageConfigNS::apply_cli_mode(cfg, m_workspace);
+    } else if (!cfg.HasMember("download") && defaultDlCfg.IsObject() &&
+               defaultDlCfg.HasMember("download")) {
         cfg.AddMember("download", defaultDlCfg["download"], cfg.GetAllocator());
     }
 
@@ -656,11 +749,62 @@ ImageService::~ImageService() {
     stop_api_server(api_server);
 
     LOG_INFO("image service is fully stopped");
+
+    if (cli_mode()) {
+        // Cli services own the outputs created for their workspace.
+        if (m_log_output) {
+            default_logger.log_output = m_prev_log_output;
+            m_log_output->destruct();
+            m_log_output = nullptr;
+        }
+        if (m_prev_audit_output) {
+            default_audit_logger.log_output = m_prev_audit_output;
+            if (m_audit_output) {
+                m_audit_output->destruct();
+                m_audit_output = nullptr;
+            }
+        }
+    }
+
+    if (m_workspace_fd >= 0) {
+        int ret = 0;
+        if (!m_keep_workspace) {
+            ret = rm_rf_contents(m_workspace_fd);
+            ::close(m_workspace_fd);
+            m_workspace_fd = -1;
+            if (::rmdir(m_workspace.c_str()) != 0)
+                ret = -1;
+        } else {
+            ::close(m_workspace_fd);
+            m_workspace_fd = -1;
+        }
+        if (ret != 0)
+            LOG_WARN("failed to remove workspace `, errno:`", m_workspace, errno);
+    } else if (!m_workspace.empty() && !m_keep_workspace) {
+        if (rm_rf(m_workspace) != 0)
+            LOG_WARN("failed to remove workspace `, errno:`", m_workspace, errno);
+    }
 }
 
 ImageService *create_image_service(const char *config_path) {
     ImageService *ret = new ImageService(config_path);
     if (ret->init() < 0) {
+        delete ret;
+        return nullptr;
+    }
+    return ret;
+}
+
+ImageService *create_cli_image_service(const char *config_path,
+                                       const std::string &workspace_base,
+                                       bool keep_workspace) {
+    ImageService *ret = new ImageService(config_path);
+    if (ret->init(workspace_base, keep_workspace) < 0) {
+        if (!ret->workspace().empty()) {
+            fprintf(stderr, "workspace: %s (log: %s, %s)\n", ret->workspace().c_str(),
+                    ret->log_path().empty() ? "none" : ret->log_path().c_str(),
+                    keep_workspace ? "kept" : "removed");
+        }
         delete ret;
         return nullptr;
     }

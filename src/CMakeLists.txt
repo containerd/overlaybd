@@ -15,6 +15,8 @@ add_library(overlaybd_image_lib
   prefetch.cpp
   tools/sha256file.cpp
   tools/comm_func.cpp
+  overlaybd/utils/config_utils.cpp
+  overlaybd/utils/fs_utils.cpp
   api_server.cpp
 )
 target_include_directories(overlaybd_image_lib PUBLIC

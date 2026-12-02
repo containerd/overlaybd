@@ -55,6 +55,22 @@ add_test(
     COMMAND ${EXECUTABLE_OUTPUT_PATH}/trace_test --gtest_filter=BinaryTraceTest.*
 )
 
+add_executable(cli_mode_test
+    cli_mode_test.cpp
+    ../overlaybd/utils/config_utils.cpp
+    ../overlaybd/utils/fs_utils.cpp
+)
+target_include_directories(cli_mode_test PUBLIC
+    ${PHOTON_INCLUDE_DIR}
+    ${RAPIDJSON_INCLUDE_DIRS}
+)
+target_link_libraries(cli_mode_test gtest gtest_main pthread)
+
+add_test(
+    NAME cli_mode_test
+    COMMAND ${EXECUTABLE_OUTPUT_PATH}/cli_mode_test
+)
+
 if (NOT ORIGIN_EXT2FS)
     set_source_files_properties(
         ${E2FS_RESIZE_DIR}/resize2fs.o
