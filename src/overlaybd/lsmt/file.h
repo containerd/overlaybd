@@ -93,6 +93,7 @@ public:
     static const int Index_Group_Commit = 10;
     static const int RemoteData = 11;
     static const int Set_Data_File_Direct_IO = 13;
+    static const int GetRWType = 14;
 
     int set_index_group_commit(size_t buffer_size) {
         return this->ioctl(Index_Group_Commit, buffer_size);

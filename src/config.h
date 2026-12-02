@@ -65,13 +65,20 @@ struct UpperConfig : public ConfigUtils::Config {
 
     static bool is_valid(rapidjson::Value &v) {
         using ConfigUtils::FieldType;
-        return ConfigUtils::HasValidFields(v, {{"index", FieldType::String},
-                                              {"data", FieldType::String},
-                                              {"target", FieldType::String},
-                                              {"gzipIndex", FieldType::String},
-                                              {"createIfMissing", FieldType::Bool},
-                                              {"vsize", FieldType::Uint64},
-                                              {"rwType", FieldType::String}});
+        if (!ConfigUtils::HasValidFields(v, {{"index", FieldType::String},
+                                             {"data", FieldType::String},
+                                             {"target", FieldType::String},
+                                             {"gzipIndex", FieldType::String},
+                                             {"createIfMissing", FieldType::Bool},
+                                             {"vsize", FieldType::Uint64},
+                                             {"rwType", FieldType::String}}))
+            return false;
+        if (v.HasMember("createIfMissing") && v["createIfMissing"].GetBool()) {
+            if (!v.HasMember("data") || v["data"].GetStringLength() == 0 ||
+                !v.HasMember("index") || v["index"].GetStringLength() == 0)
+                return false;
+        }
+        return true;
     }
     bool is_valid() { return is_valid(*this); }
 };
@@ -85,6 +92,17 @@ struct DownloadConfig : public ConfigUtils::Config {
     APPCFG_PARA(maxMBps, int, 100);
     APPCFG_PARA(tryCnt, int, 5);
     APPCFG_PARA(blockSize, uint32_t, 262144);
+
+    static bool is_valid(rapidjson::Value &v) {
+        using ConfigUtils::FieldType;
+        return ConfigUtils::HasValidFields(v, {{"enable", FieldType::Bool},
+                                               {"delay", FieldType::Int},
+                                               {"delayExtra", FieldType::Int},
+                                               {"maxMBps", FieldType::Int},
+                                               {"tryCnt", FieldType::Int},
+                                               {"blockSize", FieldType::Uint}});
+    }
+    bool is_valid() { return is_valid(*this); }
 };
 
 struct ImageConfig : public ConfigUtils::Config {
@@ -100,7 +118,12 @@ struct ImageConfig : public ConfigUtils::Config {
     APPCFG_PARA(block4k, bool, true);
 
     static bool is_valid(rapidjson::Value &v) {
-        if (!v.IsObject())
+        using ConfigUtils::FieldType;
+        if (!ConfigUtils::HasValidFields(v, {{"repoBlobUrl", FieldType::String},
+                                             {"resultFile", FieldType::String},
+                                             {"accelerationLayer", FieldType::Bool},
+                                             {"recordTracePath", FieldType::String},
+                                             {"block4k", FieldType::Bool}}))
             return false;
         if (v.HasMember("lowers")) {
             auto &lowers = v["lowers"];
@@ -112,8 +135,9 @@ struct ImageConfig : public ConfigUtils::Config {
         }
         if (v.HasMember("upper") && !UpperConfig::is_valid(v["upper"]))
             return false;
-        return (!v.HasMember("accelerationLayer") || v["accelerationLayer"].IsBool()) &&
-               (!v.HasMember("block4k") || v["block4k"].IsBool());
+        if (v.HasMember("download") && !DownloadConfig::is_valid(v["download"]))
+            return false;
+        return true;
     }
     bool is_valid() { return is_valid(*this); }
 };

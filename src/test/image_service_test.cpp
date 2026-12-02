@@ -1688,10 +1688,28 @@ TEST_F(CreateSnapshotTest, auto_create_upper_validation_and_half_state) {
 })");
     EXPECT_EQ(imgservice->create_image_file(cfg_path.c_str(), ""), nullptr);
 
-    // Half-present state (data exists, index absent) must fail without clobbering data.
+    // Mistyped top-level / download / upper fields and empty paths with createIfMissing=true
+    // must be rejected cleanly with EINVAL without aborting or silently falling back to RO.
+    for (const char *bad_cfg_json : {
+             R"([1, 2, 3])",
+             R"({"lowers":[{"file":"/opt/overlaybd/baselayers/ext4_64"}],"resultFile":123})",
+             R"({"lowers":[{"file":"/opt/overlaybd/baselayers/ext4_64"}],"recordTracePath":42})",
+             R"({"lowers":[{"file":"/opt/overlaybd/baselayers/ext4_64"}],"download":{"enable":"yes"}})",
+             R"({"lowers":[{"file":"/opt/overlaybd/baselayers/ext4_64"}],"upper":{"data":"","index":"/tmp/overlaybd/auto_bad_index.lsmt","createIfMissing":true,"vsize":1}})",
+             R"({"lowers":[{"file":"/opt/overlaybd/baselayers/ext4_64"}],"upper":{"data":"/tmp/overlaybd/auto_bad_data.lsmt","createIfMissing":true,"vsize":1}})"}) {
+        write_file(cfg_path, bad_cfg_json);
+        EXPECT_EQ(imgservice->create_image_file(cfg_path.c_str(), ""), nullptr);
+        EXPECT_EQ(errno, EINVAL);
+    }
+
+    // Half-present state (data exists, index absent) must fail with EEXIST without clobbering data,
+    // preserve errno even when resultFile cannot be opened, and populate resultFile when writable.
+    const std::string res_path = "/tmp/overlaybd/auto_bad_result.txt";
+    ::unlink(res_path.c_str());
     write_file(data_path, "existing");
     write_file(cfg_path, R"({
     "lowers": [{ "file": "/opt/overlaybd/baselayers/ext4_64" }],
+    "resultFile": "/tmp/overlaybd/nonexistent_dir/result.txt",
     "upper": {
         "data": "/tmp/overlaybd/auto_bad_data.lsmt",
         "index": "/tmp/overlaybd/auto_bad_index.lsmt",
@@ -1701,18 +1719,164 @@ TEST_F(CreateSnapshotTest, auto_create_upper_validation_and_half_state) {
     }
 })");
     EXPECT_EQ(imgservice->create_image_file(cfg_path.c_str(), ""), nullptr);
+    EXPECT_EQ(errno, EEXIST);
     EXPECT_EQ(::access(data_path.c_str(), F_OK), 0);
     EXPECT_NE(::access(index_path.c_str(), F_OK), 0);
 
+    write_file(cfg_path, R"({
+    "lowers": [{ "file": "/opt/overlaybd/baselayers/ext4_64" }],
+    "resultFile": "/tmp/overlaybd/auto_bad_result.txt",
+    "upper": {
+        "data": "/tmp/overlaybd/auto_bad_data.lsmt",
+        "index": "/tmp/overlaybd/auto_bad_index.lsmt",
+        "createIfMissing": true,
+        "vsize": 1,
+        "rwType": "hybrid"
+    }
+})");
+    EXPECT_EQ(imgservice->create_image_file(cfg_path.c_str(), ""), nullptr);
+    EXPECT_EQ(errno, EEXIST);
+    {
+        std::ifstream rf(res_path);
+        std::string res_content;
+        std::getline(rf, res_content);
+        EXPECT_NE(res_content.find("half-present"), std::string::npos) << res_content;
+    }
+
+    ::unlink(res_path.c_str());
     ::unlink(data_path.c_str());
     ::unlink(index_path.c_str());
     ::unlink(cfg_path.c_str());
+}
+
+TEST_F(CreateSnapshotTest, auto_create_upper_snapshot_guards) {
+    const std::string data0 = "/tmp/overlaybd/snap_auto_data0.lsmt";
+    const std::string index0 = "/tmp/overlaybd/snap_auto_index0.lsmt";
+    const std::string data1 = "/tmp/overlaybd/snap_auto_data1.lsmt";
+    const std::string index1 = "/tmp/overlaybd/snap_auto_index1.lsmt";
+    const std::string cfg_path = "/tmp/overlaybd/snap_auto_cfg.json";
+    const std::string new_cfg_path = "/tmp/overlaybd/snap_auto_new_cfg.json";
+    const std::string dir_link = "/tmp/overlaybd/snap_auto_dir_link";
+    for (const auto &p : {data0, index0, data1, index1, cfg_path, new_cfg_path,
+                          cfg_path + ".snapshot", cfg_path + ".snapshot.undo", dir_link}) {
+        ::unlink(p.c_str());
+    }
+
+    // Start from a 64 MiB sparse upper layer.
+    create_file_rw(data0.c_str(), index0.c_str(), true);
+    write_file(cfg_path, R"({
+    "lowers": [{ "file": "/opt/overlaybd/baselayers/ext4_64" }],
+    "upper": {
+        "data": "/tmp/overlaybd/snap_auto_data0.lsmt",
+        "index": "/tmp/overlaybd/snap_auto_index0.lsmt"
+    }
+})");
+    ImageFile *imgfile = imgservice->create_image_file(cfg_path.c_str(), "");
+    ASSERT_NE(imgfile, nullptr);
+
+    // 1. Snapshot switching sparse -> append must fail without creating files.
+    write_file(new_cfg_path, R"({
+    "lowers": [
+        { "file": "/opt/overlaybd/baselayers/ext4_64" },
+        { "file": "/tmp/overlaybd/snap_auto_data0.lsmt" }
+    ],
+    "upper": {
+        "data": "/tmp/overlaybd/snap_auto_data1.lsmt",
+        "index": "/tmp/overlaybd/snap_auto_index1.lsmt",
+        "createIfMissing": true,
+        "rwType": "append"
+    }
+})");
+    EXPECT_EQ(imgfile->create_snapshot(new_cfg_path.c_str()), -1);
+    EXPECT_EQ(errno, EINVAL);
+    EXPECT_NE(::access(data1.c_str(), F_OK), 0);
+    EXPECT_NE(::access(index1.c_str(), F_OK), 0);
+
+    // 2. Snapshot with mismatched vsize (1 GiB vs running 64 MiB) must fail without creating files.
+    write_file(new_cfg_path, R"({
+    "lowers": [
+        { "file": "/opt/overlaybd/baselayers/ext4_64" },
+        { "file": "/tmp/overlaybd/snap_auto_data0.lsmt" }
+    ],
+    "upper": {
+        "data": "/tmp/overlaybd/snap_auto_data1.lsmt",
+        "index": "/tmp/overlaybd/snap_auto_index1.lsmt",
+        "createIfMissing": true,
+        "vsize": 1
+    }
+})");
+    EXPECT_EQ(imgfile->create_snapshot(new_cfg_path.c_str()), -1);
+    EXPECT_EQ(errno, EINVAL);
+    EXPECT_NE(::access(data1.c_str(), F_OK), 0);
+
+    // 3. Reserved journal path collisions (direct and via symlinked parent dir) must fail.
+    ASSERT_EQ(::symlink("/tmp/overlaybd", dir_link.c_str()), 0);
+    for (const std::string &bad_data :
+         {cfg_path + ".snapshot", cfg_path + ".snapshot.undo",
+          dir_link + "/snap_auto_cfg.json.snapshot.undo"}) {
+        std::string bad_snap = std::string(R"({
+    "lowers": [
+        { "file": "/opt/overlaybd/baselayers/ext4_64" },
+        { "file": "/tmp/overlaybd/snap_auto_data0.lsmt" }
+    ],
+    "upper": {
+        "data": ")") + bad_data + R"(",
+        "index": "/tmp/overlaybd/snap_auto_index1.lsmt",
+        "createIfMissing": true
+    }
+})";
+        write_file(new_cfg_path, bad_snap);
+        EXPECT_EQ(imgfile->create_snapshot(new_cfg_path.c_str()), -1);
+        EXPECT_EQ(errno, EINVAL);
+        EXPECT_NE(::access((cfg_path + ".snapshot").c_str(), F_OK), 0);
+        EXPECT_NE(::access((cfg_path + ".snapshot.undo").c_str(), F_OK), 0);
+        EXPECT_NE(::access(index1.c_str(), F_OK), 0);
+    }
+
+    // 4. Snapshot omitting rwType and vsize inherits sparse mode and exact 64 MiB size;
+    //    subsequent writes survive reopen.
+    write_file(new_cfg_path, R"({
+    "lowers": [
+        { "file": "/opt/overlaybd/baselayers/ext4_64" },
+        { "file": "/tmp/overlaybd/snap_auto_data0.lsmt" }
+    ],
+    "upper": {
+        "data": "/tmp/overlaybd/snap_auto_data1.lsmt",
+        "index": "/tmp/overlaybd/snap_auto_index1.lsmt",
+        "createIfMissing": true
+    }
+})");
+    ASSERT_EQ(imgfile->create_snapshot(new_cfg_path.c_str()), 0);
+    struct stat st = {};
+    ASSERT_EQ(imgfile->fstat(&st), 0);
+    EXPECT_EQ(st.st_size, 64 << 20);
+
+    const size_t len = 64 * 1024;
+    ALIGNED_MEM4K(buf, len);
+    for (size_t i = 0; i < len; i++)
+        buf[i] = static_cast<char>((i * 17 + 3) & 0xff);
+    EXPECT_EQ(PWRITEV_SINGLE(imgfile, buf, len, 0), (ssize_t)len);
+    delete imgfile;
+
+    imgfile = imgservice->create_image_file(cfg_path.c_str(), "");
+    ASSERT_NE(imgfile, nullptr);
+    ALIGNED_MEM4K(buf0, len);
+    EXPECT_EQ(PREADV_SINGLE(imgfile, buf0, len, 0), (ssize_t)len);
+    for (size_t i = 0; i < len; i++)
+        EXPECT_EQ(buf0[i], buf[i]);
+    delete imgfile;
+
+    for (const auto &p : {data0, index0, data1, index1, cfg_path, new_cfg_path,
+                          cfg_path + ".snapshot", cfg_path + ".snapshot.undo", dir_link}) {
+        ::unlink(p.c_str());
+    }
 }
 
 namespace {
 class FailCreateIOFile : public photon::fs::ForwardFile_Ownership {
 public:
     bool fail_write = false;
+    bool short_write = false;
     bool fail_truncate = false;
 
     explicit FailCreateIOFile(photon::fs::IFile *file)
@@ -1722,6 +1886,9 @@ public:
         if (fail_write) {
             errno = ENOSPC;
             return -1;
+        }
+        if (short_write) {
+            return count > 1 ? static_cast<ssize_t>(count / 2) : 0;
         }
         return m_file->write(buf, count);
     }
@@ -1756,6 +1923,23 @@ TEST_F(CreateSnapshotTest, create_file_rw_propagates_io_errors) {
         int saved = errno;
         EXPECT_EQ(created, nullptr);
         EXPECT_EQ(saved, ENOSPC);
+    }
+
+    // Short header write must report EIO instead of stale errno (e.g. ENOENT).
+    {
+        FailCreateIOFile fdata(photon::fs::open_localfile_adaptor(
+            data_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600));
+        FailCreateIOFile findex(photon::fs::open_localfile_adaptor(
+            index_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600));
+        fdata.short_write = true;
+        errno = ENOENT;
+        LSMT::LayerInfo args(&fdata, &findex);
+        args.virtual_size = 1 << 20;
+        args.rw_type = LSMT::RWType::Hybrid;
+        auto *created = LSMT::create_file_rw(args, false);
+        int saved = errno;
+        EXPECT_EQ(created, nullptr);
+        EXPECT_EQ(saved, EIO);
     }
 
     // Header write failure on findex returns nullptr and preserves ENOSPC.

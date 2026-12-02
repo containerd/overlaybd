@@ -984,6 +984,8 @@ public:
     virtual int vioctl(int request, va_list args) override {
         if (request == GetType)
             return LSMTReadOnlyFile::vioctl(request, args);
+        if (request == GetRWType)
+            return static_cast<int>(m_rw_type);
         if (request == Set_Data_File_Direct_IO) {
             m_data_file_direct_io = va_arg(args, int) != 0;
             if (m_data_file_direct_io) {
@@ -1431,6 +1433,13 @@ public:
     }
 
     int restack(IFileRW *upper_layer, const std::function<int()> &commit) override {
+        auto upper = (LSMTFile *)upper_layer;
+        if (!upper || m_filetype != upper->m_filetype) {
+            LOG_ERROR_RETURN(EINVAL, -1,
+                             "restack requires matching upper layer type (current=`, new=`)",
+                             static_cast<int>(m_filetype),
+                             upper ? static_cast<int>(upper->m_filetype) : -1);
+        }
         Lock _(m_rw_mtx);
         if (flush_index_log() != 0)
             LOG_ERRNO_RETURN(0, -1, "flush index log before restack failed");
@@ -2028,22 +2037,34 @@ IFileRW *create_file_rw(const LayerInfo &args, bool ownership) {
     LOG_DEBUG("RWFile uuid: `", rst->m_uuid[0]);
     rst->m_vsize = args.virtual_size;
     rst->m_file_ownership = ownership;
-    if (write_header_trailer(fdata, true, false, true, 0, 0, args) !=
-            static_cast<int>(HeaderTrailer::SPACE) ||
-        (args.rw_type != RWType::Sparse &&
-         write_header_trailer(findex, true, false, false, HeaderTrailer::SPACE, 0, args) !=
-             static_cast<int>(HeaderTrailer::SPACE)) ||
-        (args.rw_type == RWType::Sparse &&
-         fdata->ftruncate(args.virtual_size + HeaderTrailer::SPACE) != 0)) {
-        int saved = errno != 0 ? errno : EIO;
+    int saved_errno = 0;
+    errno = 0;
+    int ret = write_header_trailer(fdata, true, false, true, 0, 0, args);
+    if (ret != static_cast<int>(HeaderTrailer::SPACE)) {
+        saved_errno = (ret < 0 && errno != 0) ? errno : EIO;
+    } else if (args.rw_type != RWType::Sparse) {
+        errno = 0;
+        ret = write_header_trailer(findex, true, false, false, HeaderTrailer::SPACE, 0, args);
+        if (ret != static_cast<int>(HeaderTrailer::SPACE)) {
+            saved_errno = (ret < 0 && errno != 0) ? errno : EIO;
+        }
+    } else {
+        errno = 0;
+        if (fdata->ftruncate(args.virtual_size + HeaderTrailer::SPACE) != 0) {
+            saved_errno = errno != 0 ? errno : EIO;
+        }
+    }
+    if (saved_errno != 0) {
         rst->m_file_ownership = false;
         delete rst;
-        errno = saved;
+        errno = saved_errno;
         return nullptr;
     }
     if (findex && !(rst->m_log = IndexLog::open(findex, ownership))) {
+        int log_errno = errno != 0 ? errno : EIO;
         rst->m_file_ownership = false;
         delete rst;
+        errno = log_errno;
         return nullptr;
     }
     HeaderTrailer tmp;
