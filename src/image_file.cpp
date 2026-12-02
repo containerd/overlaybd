@@ -13,6 +13,7 @@
    See the License for the specific language governing permissions and
    limitations under the License.
 */
+#include <cstdint>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -675,11 +676,204 @@ ERROR_EXIT:
     return NULL;
 }
 
-LSMT::IFileRW *ImageFile::open_upper(ImageConfigNS::UpperConfig &upper) {
+struct UpperCreateOpts {
+    bool is_snapshot = false;
+    uint64_t required_vsize_bytes = 0;
+    LSMT::RWType default_rw_type = LSMT::RWType::Append;
+};
+
+static std::string canonical_path_for_create(const std::string &path) {
+    std::string p = absolute_path(path);
+    while (p.size() > 1 && p.back() == '/')
+        p.pop_back();
+    auto slash = p.find_last_of('/');
+    std::string dir = (slash == std::string::npos) ? "."
+                      : (slash == 0 ? "/" : p.substr(0, slash));
+    std::string base = (slash == std::string::npos) ? p : p.substr(slash + 1);
+    char resolved[PATH_MAX];
+    if (::realpath(dir.c_str(), resolved) != nullptr) {
+        std::string rdir(resolved);
+        return rdir == "/" ? ("/" + base) : (rdir + "/" + base);
+    }
+    return p;
+}
+
+static bool is_reserved_config_path(const std::string &path, const std::string &config_path) {
+    if (config_path.empty())
+        return false;
+    std::string canon = canonical_path_for_create(path);
+    return canon == canonical_path_for_create(config_path) ||
+           canon == canonical_path_for_create(config_path + SNAPSHOT_SUFFIX) ||
+           canon == canonical_path_for_create(config_path + SNAPSHOT_UNDO_SUFFIX);
+}
+
+static bool parse_upper_rw_type(const std::string &rw_type, LSMT::RWType &out) {
+    if (rw_type.empty() || rw_type == "append") {
+        out = LSMT::RWType::Append;
+        return true;
+    }
+    if (rw_type == "sparse") {
+        out = LSMT::RWType::Sparse;
+        return true;
+    }
+    if (rw_type == "hybrid") {
+        out = LSMT::RWType::Hybrid;
+        return true;
+    }
+    return false;
+}
+
+// Create an empty LSMT RW upper layer in-process when createIfMissing is set
+// and neither data nor index exists yet, avoiding an external overlaybd-create
+// subprocess on the hot open/acquire path.
+static int ensure_upper_created(ImageConfigNS::UpperConfig &upper,
+                                const std::string &config_path,
+                                const UpperCreateOpts *opts,
+                                std::string &err_msg) {
+    if (!upper.is_valid()) {
+        LOG_ERROR("invalid upper config fields");
+        err_msg = "invalid upper config fields";
+        errno = EINVAL;
+        return -1;
+    }
+    if (!upper.createIfMissing())
+        return 0;
+    if (!upper.target().empty()) {
+        LOG_ERROR("upper.createIfMissing is not supported with turboOCI target `", upper.target());
+        err_msg = "upper.createIfMissing is not supported with turboOCI target";
+        errno = EINVAL;
+        return -1;
+    }
+    if (is_reserved_config_path(upper.data(), config_path) ||
+        is_reserved_config_path(upper.index(), config_path)) {
+        LOG_ERROR("refusing to auto-create upper layer at reserved config/journal path: data=`, index=`",
+                  upper.data(), upper.index());
+        err_msg = "upper path collides with reserved config or snapshot journal path";
+        errno = EINVAL;
+        return -1;
+    }
+    if (canonical_path_for_create(upper.data()) == canonical_path_for_create(upper.index())) {
+        LOG_ERROR("upper.data and upper.index must be distinct paths: `", upper.data());
+        err_msg = "upper.data and upper.index must be distinct paths";
+        errno = EINVAL;
+        return -1;
+    }
+    bool data_exists = path_exists(upper.data());
+    bool idx_exists = path_exists(upper.index());
+    if (data_exists && idx_exists)
+        return 0;
+    if (data_exists != idx_exists) {
+        LOG_ERROR("refusing to auto-create upper layer with half-present state: data=` (exists=`), index=` (exists=`)",
+                  upper.data(), data_exists, upper.index(), idx_exists);
+        err_msg = "half-present upper layer state";
+        errno = EEXIST;
+        return -1;
+    }
+    const uint64_t max_vsize_bytes =
+        LSMT::Segment::MAX_OFFSET * static_cast<uint64_t>(LSMT::ALIGNMENT);
+    const uint64_t max_vsize_gb = max_vsize_bytes >> 30;
+    uint64_t vsize_gb = upper.vsize();
+    uint64_t virtual_size = 0;
+    if (opts && opts->is_snapshot) {
+        if (vsize_gb == 0) {
+            virtual_size = opts->required_vsize_bytes;
+            if (virtual_size == 0 || virtual_size > max_vsize_bytes ||
+                (virtual_size % LSMT::ALIGNMENT4K) != 0) {
+                LOG_ERROR("invalid snapshot virtual size ` bytes", virtual_size);
+                err_msg = "invalid snapshot virtual size";
+                errno = EINVAL;
+                return -1;
+            }
+        } else if (vsize_gb > max_vsize_gb || (vsize_gb << 30) != opts->required_vsize_bytes) {
+            LOG_ERROR("upper.vsize ` GiB does not match running image size ` bytes",
+                      vsize_gb, opts->required_vsize_bytes);
+            err_msg = "upper.vsize does not match running image size";
+            errno = EINVAL;
+            return -1;
+        } else {
+            virtual_size = vsize_gb << 30;
+        }
+    } else {
+        if (vsize_gb == 0 || vsize_gb > max_vsize_gb) {
+            LOG_ERROR("invalid upper.vsize ` GiB for createIfMissing", vsize_gb);
+            err_msg = "invalid upper.vsize";
+            errno = EINVAL;
+            return -1;
+        }
+        virtual_size = vsize_gb << 30;
+    }
+
+    LSMT::RWType rw_type =
+        (opts && opts->is_snapshot) ? opts->default_rw_type : LSMT::RWType::Append;
+    if (!upper.rwType().empty() && !parse_upper_rw_type(upper.rwType(), rw_type)) {
+        LOG_ERROR("invalid upper.rwType ` (expected append, sparse, or hybrid)", upper.rwType());
+        err_msg = "invalid upper.rwType";
+        errno = EINVAL;
+        return -1;
+    }
+    if (opts && opts->is_snapshot &&
+        (rw_type == LSMT::RWType::Sparse) != (opts->default_rw_type == LSMT::RWType::Sparse)) {
+        LOG_ERROR("snapshot upper.rwType ` is incompatible with running upper layer",
+                  upper.rwType());
+        err_msg = "incompatible upper.rwType for snapshot";
+        errno = EINVAL;
+        return -1;
+    }
+
+    const int flag = O_RDWR | O_EXCL | O_CREAT;
+    const mode_t mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
+    IFile *fdata = open_localfile_adaptor(upper.data().c_str(), flag, mode);
+    if (!fdata) {
+        int saved = errno;
+        LOG_ERROR("create upper data ` failed: `", upper.data(), strerror(saved));
+        err_msg = std::string("create upper data failed: ") + strerror(saved);
+        errno = saved;
+        return -1;
+    }
+    IFile *findex = open_localfile_adaptor(upper.index().c_str(), flag, mode);
+    if (!findex) {
+        int saved = errno;
+        LOG_ERROR("create upper index ` failed: `", upper.index(), strerror(saved));
+        delete fdata;
+        ::unlink(upper.data().c_str());
+        err_msg = std::string("create upper index failed: ") + strerror(saved);
+        errno = saved;
+        return -1;
+    }
+    LSMT::LayerInfo args(fdata, findex);
+    args.virtual_size = virtual_size;
+    args.rw_type = rw_type;
+    LSMT::IFileRW *created = LSMT::create_file_rw(args, false);
+    if (!created) {
+        int saved = errno;
+        LOG_ERROR("LSMT::create_file_rw failed for upper data=`, index=`", upper.data(), upper.index());
+        delete fdata;
+        delete findex;
+        ::unlink(upper.data().c_str());
+        ::unlink(upper.index().c_str());
+        err_msg = std::string("create upper LSMT layer failed: ") + strerror(saved);
+        errno = saved;
+        return -1;
+    }
+    delete created;
+    delete fdata;
+    delete findex;
+    return 0;
+}
+
+LSMT::IFileRW *ImageFile::open_upper(ImageConfigNS::UpperConfig &upper,
+                                     const UpperCreateOpts *create_opts) {
     IFile *data_file = NULL;
     IFile *idx_file = NULL;
     IFile *target_file = NULL;
     LSMT::IFileRW *ret = NULL;
+    std::string create_err;
+    if (ensure_upper_created(upper, config_path, create_opts, create_err) != 0) {
+        int saved = errno;
+        set_failed("failed to auto-create upper layer: ", create_err);
+        errno = saved;
+        return NULL;
+    }
     auto engine = image_service.global_conf.ioEngine();
     if (!upper.target().empty() || engine == ioengine_posixaio)
         engine = ioengine_psync;
@@ -743,14 +937,21 @@ LSMT::IFileRW *ImageFile::open_upper(ImageConfigNS::UpperConfig &upper) {
     }
     return ret;
 
-ERROR_EXIT:
+ERROR_EXIT: {
+    int saved_errno = errno;
     delete data_file;
     delete idx_file;
     delete ret;
+    errno = saved_errno;
     return NULL;
+}
 }
 
 int ImageFile::init_image_file() {
+    if (!conf.is_valid()) {
+        set_failed("invalid image config");
+        LOG_ERROR_RETURN(EINVAL, -1, "invalid image config: `", config_path);
+    }
     // a pending snapshot must be rolled back before any layer is opened
     if (recover_pending_snapshot() != 0) {
         set_failed("failed to recover the pending snapshot");
@@ -855,10 +1056,13 @@ SUCCESS_EXIT:
     }
     return 1;
 
-ERROR_EXIT:
+ERROR_EXIT: {
+    int saved_errno = errno;
     delete lower_file;
     delete upper_file;
+    errno = saved_errno;
     return -1;
+}
 }
 
 int ImageFile::compact(IFile *as) {
@@ -992,11 +1196,31 @@ int ImageFile::create_snapshot(const char *new_config_path) {
     if (validate_snapshot_config(conf, new_cfg, move_to) != 0)
         return -1;
 
+    struct stat cur_st = {};
+    if (m_file->fstat(&cur_st) != 0)
+        LOG_ERRNO_RETURN(0, -1, "fstat running image failed.");
+    if (cur_st.st_size <= 0)
+        LOG_ERROR_RETURN(EINVAL, -1, "invalid running image size `.", cur_st.st_size);
+    int cur_rw = ((LSMT::IFileRW *)m_file)->ioctl(LSMT::IFileRW::GetRWType);
+    if (cur_rw < 0)
+        LOG_ERROR_RETURN(EINVAL, -1, "failed to get current upper rwType.");
+
     auto upper = new_cfg.upper();
-    std::unique_ptr<LSMT::IFileRW> upper_guard(open_upper(upper));
+    UpperCreateOpts create_opts;
+    create_opts.is_snapshot = true;
+    create_opts.required_vsize_bytes = static_cast<uint64_t>(cur_st.st_size);
+    create_opts.default_rw_type = static_cast<LSMT::RWType>(cur_rw);
+    std::unique_ptr<LSMT::IFileRW> upper_guard(open_upper(upper, &create_opts));
     auto upper_file = upper_guard.get();
     if (!upper_file)
         LOG_ERROR_RETURN(0, -1, "Open upper layer failed.");
+    if (static_cast<LSMT::RWType>(cur_rw) == LSMT::RWType::Sparse) {
+        struct stat upper_st = {};
+        if (upper_file->fstat(&upper_st) != 0 || upper_st.st_size != cur_st.st_size)
+            LOG_ERROR_RETURN(EINVAL, -1,
+                             "snapshot sparse upper size ` does not match running image size `.",
+                             upper_st.st_size, cur_st.st_size);
+    }
 
     if (((LSMT::IFileRO *)m_lower_file)->reserve_files(1) != 0)
         LOG_ERROR_RETURN(0, -1, "failed to reserve a slot for the sealed layer.");
@@ -1042,7 +1266,8 @@ int ImageFile::create_snapshot(const char *new_config_path) {
     swap_snapshot_layers(upper_file);
     upper_guard.release();
     conf.Swap(new_cfg);
-    ::unlink(undo_path.c_str());
+    if (!move_to.empty())
+        ::unlink(undo_path.c_str());
     LOG_INFO("snapshot committed, config ` is updated.", config_path);
     return 0;
 }

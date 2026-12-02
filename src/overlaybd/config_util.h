@@ -117,7 +117,7 @@ struct is_vector<
     static bool const value = true;
 };
 
-enum class FieldType { String, Uint64, Bool };
+enum class FieldType { String, Uint64, Uint, Int, Bool };
 
 struct FieldSpec {
     const char *name;
@@ -133,9 +133,24 @@ inline bool HasValidFields(Value &obj, std::initializer_list<FieldSpec> fields) 
         if (!obj.HasMember(f.name))
             continue;
         auto &v = obj[f.name];
-        bool ok = f.type == FieldType::String   ? v.IsString()
-                  : f.type == FieldType::Uint64 ? v.IsUint64()
-                                                : v.IsBool();
+        bool ok = false;
+        switch (f.type) {
+        case FieldType::String:
+            ok = v.IsString();
+            break;
+        case FieldType::Uint64:
+            ok = v.IsUint64();
+            break;
+        case FieldType::Uint:
+            ok = v.IsUint();
+            break;
+        case FieldType::Int:
+            ok = v.IsInt();
+            break;
+        case FieldType::Bool:
+            ok = v.IsBool();
+            break;
+        }
         if (!ok)
             return false;
     }
