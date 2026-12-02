@@ -19,8 +19,6 @@
 #include <cstdio>
 
 #include <rapidjson/document.h>
-#include <rapidjson/stringbuffer.h>
-#include <rapidjson/writer.h>
 
 std::string ublk_image_cache_key(const std::string &canonical_path) {
     // FNV-1a 64-bit: tiny, dependency-free, stable across runs and platforms;
@@ -53,11 +51,8 @@ bool ublk_config_has_upper(const std::string &image_json) {
     return false;
 }
 
-int ublk_patch_cache_dirs(const std::string &base_json, const std::string &cache_dir,
-                          std::string &out_json) {
-    rapidjson::Document doc;
-    doc.Parse(base_json.c_str());
-    if (doc.HasParseError() || !doc.IsObject())
+int ublk_patch_cache_dirs(rapidjson::Document &doc, const std::string &cache_dir) {
+    if (!doc.IsObject())
         return -1;
 
     auto &alloc = doc.GetAllocator();
@@ -79,10 +74,5 @@ int ublk_patch_cache_dirs(const std::string &base_json, const std::string &cache
     // gzip cache has its own directory; only patch if the section exists
     if (doc.HasMember("gzipCacheConfig"))
         set_str(doc["gzipCacheConfig"], "cacheDir", gzip_dir);
-
-    rapidjson::StringBuffer sb;
-    rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
-    doc.Accept(writer);
-    out_json.assign(sb.GetString(), sb.GetSize());
     return 0;
 }

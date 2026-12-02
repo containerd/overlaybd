@@ -15,17 +15,16 @@
 */
 #pragma once
 
+#include <rapidjson/document.h>
+
 #include <string>
 
 // Rewrite every cache directory in a service config JSON to live under
 // cache_dir (registry cache -> <cache_dir>/registry_cache, gzip cache ->
-// <cache_dir>/gzip_cache). Pure string -> string transformation, kept apart
-// from ublk_device.cpp so it is unit-testable without photon/ImageService.
-//
-// Returns 0 on success with the serialized result in out_json, -1 if
-// base_json is not a valid JSON object.
-int ublk_patch_cache_dirs(const std::string &base_json, const std::string &cache_dir,
-                          std::string &out_json);
+// <cache_dir>/gzip_cache). Returns 0 on success, -1 if doc is not an object.
+// Kept apart from ublk_device.cpp so it is unit-testable without
+// photon/ImageService.
+int ublk_patch_cache_dirs(rapidjson::Document &doc, const std::string &cache_dir);
 
 // Derive the per-image cache subdirectory name from the canonicalized
 // (realpath'd) image config path: 16 hex chars of FNV-1a 64. Cache identity

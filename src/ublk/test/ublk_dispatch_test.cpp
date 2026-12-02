@@ -246,36 +246,43 @@ TEST(cli, list_and_missing_subcommand) {
 // ---------------------------------------------------------------------------
 
 TEST(config_patch, rewrites_all_cache_dirs) {
-    std::string base = R"({
+    rapidjson::Document doc;
+    doc.Parse(R"({
         "logConfig": { "logLevel": 1 },
         "cacheConfig": { "cacheType": "file", "cacheDir": "/opt/overlaybd/registry_cache" },
         "gzipCacheConfig": { "enable": true, "cacheDir": "/opt/overlaybd/gzip_cache" }
-    })";
-    std::string out;
-    ASSERT_EQ(ublk_patch_cache_dirs(base, "/var/cache/obd-dev0", out), 0);
-    EXPECT_NE(out.find("/var/cache/obd-dev0/registry_cache"), std::string::npos);
-    EXPECT_NE(out.find("/var/cache/obd-dev0/gzip_cache"), std::string::npos);
-    EXPECT_EQ(out.find("/opt/overlaybd/registry_cache"), std::string::npos);
-    EXPECT_EQ(out.find("/opt/overlaybd/gzip_cache"), std::string::npos);
+    })");
+    ASSERT_FALSE(doc.HasParseError());
+    ASSERT_EQ(ublk_patch_cache_dirs(doc, "/var/cache/obd-dev0"), 0);
+    EXPECT_STREQ(doc["cacheConfig"]["cacheDir"].GetString(),
+                 "/var/cache/obd-dev0/registry_cache");
+    EXPECT_STREQ(doc["registryCacheDir"].GetString(),
+                 "/var/cache/obd-dev0/registry_cache");
+    EXPECT_STREQ(doc["gzipCacheConfig"]["cacheDir"].GetString(),
+                 "/var/cache/obd-dev0/gzip_cache");
     // unrelated fields survive the rewrite
-    EXPECT_NE(out.find("\"cacheType\":\"file\""), std::string::npos);
-    EXPECT_NE(out.find("\"logLevel\":1"), std::string::npos);
+    EXPECT_STREQ(doc["cacheConfig"]["cacheType"].GetString(), "file");
+    EXPECT_EQ(doc["logConfig"]["logLevel"].GetInt(), 1);
 }
 
 TEST(config_patch, legacy_config_without_cache_sections) {
-    std::string out;
-    ASSERT_EQ(ublk_patch_cache_dirs("{}", "/tmp/c", out), 0);
+    rapidjson::Document doc;
+    doc.Parse("{}");
+    ASSERT_FALSE(doc.HasParseError());
+    ASSERT_EQ(ublk_patch_cache_dirs(doc, "/tmp/c"), 0);
     // both the legacy field and the new-style section are covered
-    EXPECT_NE(out.find("\"registryCacheDir\":\"/tmp/c/registry_cache\""),
-              std::string::npos);
-    EXPECT_NE(out.find("\"cacheConfig\""), std::string::npos);
-    EXPECT_EQ(out.find("gzipCacheConfig"), std::string::npos); // section not invented
+    EXPECT_STREQ(doc["registryCacheDir"].GetString(), "/tmp/c/registry_cache");
+    EXPECT_STREQ(doc["cacheConfig"]["cacheDir"].GetString(), "/tmp/c/registry_cache");
+    EXPECT_FALSE(doc.HasMember("gzipCacheConfig")); // section not invented
 }
 
-TEST(config_patch, rejects_invalid_json) {
-    std::string out;
-    EXPECT_NE(ublk_patch_cache_dirs("not json", "/tmp/c", out), 0);
-    EXPECT_NE(ublk_patch_cache_dirs("[1,2]", "/tmp/c", out), 0); // array, not object
+TEST(config_patch, rejects_non_object) {
+    rapidjson::Document null_doc;
+    EXPECT_NE(ublk_patch_cache_dirs(null_doc, "/tmp/c"), 0);
+    rapidjson::Document array_doc;
+    array_doc.Parse("[1,2]");
+    ASSERT_FALSE(array_doc.HasParseError());
+    EXPECT_NE(ublk_patch_cache_dirs(array_doc, "/tmp/c"), 0);
 }
 
 TEST(config_patch, image_cache_key_is_stable_hex16) {

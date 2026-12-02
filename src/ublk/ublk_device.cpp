@@ -19,6 +19,8 @@
 
 #include "../image_file.h"
 #include "../image_service.h"
+#include "../overlaybd/utils/config_utils.h"
+#include "../overlaybd/utils/fs_utils.h"
 
 #include <photon/common/alog.h>
 #include <photon/common/utility.h>
@@ -460,20 +462,6 @@ void UblkDevice::ctrl_del_and_deinit() {
     ctrl_dev_ = nullptr;
 }
 
-// mkdir -p: ImageService's create_dir only does single-level mkdir, so a
-// fresh --cache-dir path must be created (with subdirs) before the service
-// initializes.
-static int mkdir_p(const std::string &path, mode_t mode) {
-    for (size_t i = 1; i <= path.size(); i++) {
-        if (i == path.size() || path[i] == '/') {
-            std::string cur = path.substr(0, i);
-            if (mkdir(cur.c_str(), mode) != 0 && errno != EEXIST)
-                return -1;
-        }
-    }
-    return 0;
-}
-
 // --cache-dir support: ImageService parses its cache directories deep inside
 // init(), so the override is applied by writing a patched copy of the service
 // config into the run dir and pointing create_image_service at it (keeps the
@@ -485,16 +473,10 @@ static int make_patched_service_config(const std::string &service_config_path,
     const char *base_path = service_config_path.empty()
                                 ? "/etc/overlaybd/overlaybd.json" // create_image_service default
                                 : service_config_path.c_str();
-    std::ifstream in(base_path);
-    if (!in) {
-        fprintf(stderr, "overlaybd-ublk: cannot read service config %s\n", base_path);
+    ConfigUtils::Document doc;
+    if (ConfigUtils::load_json(base_path, doc) != 0)
         return -1;
-    }
-    std::string base_json((std::istreambuf_iterator<char>(in)),
-                          std::istreambuf_iterator<char>());
-
-    std::string patched;
-    if (ublk_patch_cache_dirs(base_json, cache_root, patched) != 0) {
+    if (ublk_patch_cache_dirs(doc, cache_root) != 0) {
         fprintf(stderr, "overlaybd-ublk: service config %s is not a valid JSON object\n",
                 base_path);
         return -1;
@@ -503,11 +485,8 @@ static int make_patched_service_config(const std::string &service_config_path,
     char path[128];
     snprintf(path, sizeof(path), "%s/%d.service.json", OVERLAYBD_UBLK_RUN_DIR,
              (int)getpid());
-    std::ofstream out(path, std::ios::trunc);
-    if (!out || !(out << patched)) {
-        fprintf(stderr, "overlaybd-ublk: cannot write %s\n", path);
+    if (ConfigUtils::write_json(doc, path) != 0)
         return -1;
-    }
     out_path = path;
     return 0;
 }
