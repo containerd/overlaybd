@@ -21,6 +21,7 @@
 #include <linux/falloc.h>
 #include <ublk_cmd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <vector>
@@ -700,6 +701,52 @@ TEST(state_store, check_local_backing_classifies_missing_upper_and_config) {
     EXPECT_EQ(ublkd_check_local_backing(rw_cfg, sha, err),
               UblkdLocalBackingStatus::Missing);
 
+    // Lower file and dir are alternative candidates matching ImageFile::open_localfile():
+    // valid file with absent dir -> OK; missing file with dir/overlaybd.commit -> OK;
+    // empty dir with no commit/sealed candidate -> Missing.
+    std::string lower_file = dir + "/layer.commit";
+    write_file_str(lower_file, "x");
+    std::string alt_file_cfg = dir + "/alt_file.json";
+    write_file_str(alt_file_cfg,
+                   R"({"lowers":[{"file":")" + lower_file + R"(","dir":")" + dir +
+                       R"(/absent_dir"}]})");
+    EXPECT_EQ(ublkd_check_local_backing(alt_file_cfg, sha, err),
+              UblkdLocalBackingStatus::OK)
+        << err;
+
+    std::string layer_dir = dir + "/layer_dir";
+    ASSERT_EQ(mkdir(layer_dir.c_str(), 0700), 0);
+    std::string alt_dir_cfg = dir + "/alt_dir.json";
+    write_file_str(alt_dir_cfg,
+                   R"({"lowers":[{"file":")" + dir + R"(/missing_file","dir":")" +
+                       layer_dir + R"("}]})");
+    EXPECT_EQ(ublkd_check_local_backing(alt_dir_cfg, sha, err),
+              UblkdLocalBackingStatus::Missing);
+    write_file_str(layer_dir + "/overlaybd.commit", "c");
+    EXPECT_EQ(ublkd_check_local_backing(alt_dir_cfg, sha, err),
+              UblkdLocalBackingStatus::OK)
+        << err;
+    unlink((layer_dir + "/overlaybd.commit").c_str());
+    rmdir(layer_dir.c_str());
+
+    // turboOCI upper: gzipIndex is required when target is set.
+    write_file_str(data_path, "d");
+    write_file_str(index_path, "i");
+    std::string target_path = dir + "/target.tar.gz";
+    std::string gzip_idx = dir + "/target.gzip.idx";
+    write_file_str(target_path, "t");
+    std::string turbo_cfg = dir + "/turbo.json";
+    write_file_str(turbo_cfg,
+                   R"({"upper":{"data":")" + data_path + R"(","index":")" + index_path +
+                       R"(","target":")" + target_path + R"(","gzipIndex":")" + gzip_idx +
+                       R"("}})");
+    EXPECT_EQ(ublkd_check_local_backing(turbo_cfg, sha, err),
+              UblkdLocalBackingStatus::Missing);
+    write_file_str(gzip_idx, "g");
+    EXPECT_EQ(ublkd_check_local_backing(turbo_cfg, sha, err),
+              UblkdLocalBackingStatus::OK)
+        << err;
+
     remove_dir_files(dir);
 }
 
@@ -773,13 +820,26 @@ TEST(state_store, save_load_remove_and_corrupt_tolerance) {
 
     std::vector<UblkdStateRecord> loaded;
     std::vector<std::string> warnings;
-    ASSERT_EQ(store.load_all(loaded, warnings), 0);
+    std::vector<int> skipped_ids;
+    ASSERT_EQ(store.load_all(loaded, warnings, &skipped_ids), 0);
     ASSERT_EQ(loaded.size(), 2u);
     EXPECT_EQ(loaded[0].dev_id, 2);
     EXPECT_EQ(loaded[0].refcount, 2);
     EXPECT_EQ(loaded[1].dev_id, 7);
     EXPECT_TRUE(loaded[1].writable);
     EXPECT_EQ(warnings.size(), 3u); // corrupt 5.json, mismatched 9.json, stray notes.txt
+    std::sort(skipped_ids.begin(), skipped_ids.end());
+    ASSERT_EQ(skipped_ids.size(), 2u);
+    EXPECT_EQ(skipped_ids[0], 5);
+    EXPECT_EQ(skipped_ids[1], 9);
+
+    UblkdStateRecord single;
+    EXPECT_EQ(store.load(2, single, err), 0) << err;
+    EXPECT_EQ(single.dev_id, 2);
+    EXPECT_EQ(single.refcount, 2);
+    EXPECT_EQ(store.load(99, single, err), 1); // absent
+    EXPECT_EQ(store.load(5, single, err), -1); // corrupt
+    EXPECT_EQ(store.load(9, single, err), -1); // dev_id mismatch
 
     ASSERT_EQ(store.remove(7, err), 0) << err;
     ASSERT_EQ(store.remove(7, err), 0) << err; // idempotent ENOENT

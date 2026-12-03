@@ -26,6 +26,7 @@
 #include "blkdev_hygiene.h"
 
 #include "../image_service.h"
+#include "../api_server.h"
 #include "../image_file.h"
 #include "../version.h"
 
@@ -102,6 +103,15 @@ public:
 
     UblkdServer(ImageService *service, std::string cache_base)
         : service_(service), cache_base_(std::move(cache_base)) {
+        if (service_) {
+            service_->on_snapshot_prepare = [this](const std::string &cfg,
+                                                   const std::string &next_bytes) {
+                return handle_snapshot_prepare(cfg, next_bytes);
+            };
+            service_->on_snapshot_finish = [this](const std::string &cfg, bool committed) {
+                handle_snapshot_finish(cfg, committed);
+            };
+        }
     }
 
     void configure_recovery(RecoveryMode mode, uint64_t owner_flags,
@@ -112,15 +122,6 @@ public:
         recovery_timeout_sec_ = timeout_sec > 0 ? timeout_sec : 60;
         state_store_ = std::move(state_store);
         destroy_on_shutdown_ = (mode == RecoveryMode::off);
-        if (service_ && state_store_) {
-            service_->on_snapshot_prepare = [this](const std::string &cfg,
-                                                   const std::string &next_bytes) {
-                return handle_snapshot_prepare(cfg, next_bytes);
-            };
-            service_->on_snapshot_finish = [this](const std::string &cfg, bool committed) {
-                handle_snapshot_finish(cfg, committed);
-            };
-        }
     }
 
     bool recovery_enabled() const {
@@ -147,7 +148,9 @@ public:
 
         std::vector<UblkdStateRecord> records;
         std::vector<std::string> warnings;
-        if (state_store_->load_all(records, warnings) != 0) {
+        std::vector<int> skipped_ids;
+        int load_ret = state_store_->load_all(records, warnings, &skipped_ids);
+        if (load_ret != 0) {
             for (const auto &w : warnings)
                 LOG_ERROR("ublkd startup recovery: `", w.c_str());
         } else {
@@ -155,19 +158,39 @@ public:
                 LOG_WARN("ublkd startup recovery: `", w.c_str());
         }
 
-        std::set<int> recorded_ids;
+        std::set<int> recorded_ids(skipped_ids.begin(), skipped_ids.end());
         std::vector<UblkdStateRecord> candidates;
         int swept_orphans = 0;
         for (const auto &rec : records) {
             recorded_ids.insert(rec.dev_id);
+            UblkKernelDevInfo kinfo;
             auto kit = own_kernel.find(rec.dev_id);
-            if (kit == own_kernel.end()) {
-                LOG_INFO("ublkd startup recovery: removing stale state for absent dev `",
-                         rec.dev_id);
-                remove_persisted_entry(rec.dev_id);
-                continue;
+            if (kit != own_kernel.end()) {
+                kinfo = kit->second;
+            } else {
+                // Re-query the kernel directly so a transient /dev scan or
+                // GET_DEV_INFO error never deletes a valid persisted record.
+                int kr = ublk_kernel_get_dev_info(rec.dev_id, kinfo);
+                if (kr == -ENODEV || kr == -ENOENT) {
+                    LOG_INFO("ublkd startup recovery: removing stale state for absent dev `",
+                             rec.dev_id);
+                    remove_persisted_entry(rec.dev_id);
+                    continue;
+                }
+                if (kr != 0) {
+                    LOG_WARN("ublkd startup recovery: GET_DEV_INFO(`) failed (`), preserving state",
+                             rec.dev_id, kr);
+                    continue;
+                }
+                if (!ublkd_flags_match_owner(kinfo.ublksrv_flags, owner_flags_)) {
+                    LOG_WARN("ublkd startup recovery: dev ` has foreign owner tag, removing stale state",
+                             rec.dev_id);
+                    remove_persisted_entry(rec.dev_id);
+                    continue;
+                }
+                own_kernel[rec.dev_id] = kinfo;
             }
-            if (kit->second.state == UBLK_S_DEV_DEAD) {
+            if (kinfo.state == UBLK_S_DEV_DEAD) {
                 LOG_WARN("ublkd startup recovery: dev ` is DEAD, removing state and sweeping",
                          rec.dev_id);
                 remove_persisted_entry(rec.dev_id);
@@ -178,20 +201,24 @@ public:
             candidates.push_back(rec);
         }
 
-        for (const auto &kv : own_kernel) {
-            int id = kv.first;
-            const auto &kinfo = kv.second;
-            if (recorded_ids.count(id))
-                continue;
-            if (!is_sweepable_kernel_state(kinfo.state)) {
-                LOG_WARN("ublkd startup recovery: skipping unrecorded non-quiesced dev ` (state=`, pid=`)",
-                         id, (int)kinfo.state, kinfo.owner_pid);
-                continue;
+        if (load_ret != 0) {
+            LOG_WARN("ublkd startup recovery: skipping orphan sweep due to incomplete state enumeration");
+        } else {
+            for (const auto &kv : own_kernel) {
+                int id = kv.first;
+                const auto &kinfo = kv.second;
+                if (recorded_ids.count(id))
+                    continue;
+                if (!is_sweepable_kernel_state(kinfo.state)) {
+                    LOG_WARN("ublkd startup recovery: skipping unrecorded non-quiesced dev ` (state=`, pid=`)",
+                             id, (int)kinfo.state, kinfo.owner_pid);
+                    continue;
+                }
+                LOG_INFO("ublkd startup recovery: sweeping unowned orphan dev ` (state=`)",
+                         id, (int)kinfo.state);
+                ublk_kernel_async_delete_dev(id);
+                swept_orphans++;
             }
-            LOG_INFO("ublkd startup recovery: sweeping unowned orphan dev ` (state=`)",
-                     id, (int)kinfo.state);
-            ublk_kernel_async_delete_dev(id);
-            swept_orphans++;
         }
 
         int recovered = 0;
@@ -314,9 +341,16 @@ public:
     }
 
     ~UblkdServer() {
-        if (service_) {
-            service_->on_snapshot_prepare = nullptr;
-            service_->on_snapshot_finish = nullptr;
+        // Reject new live snapshots immediately, drain any snapshot that has
+        // already passed prepare so its finish hook persists the new digest,
+        // and stop the snapshot TCP server before detaching/tearing down
+        // devices. Keep hooks rejecting until teardown completes.
+        shutting_down_ = true;
+        while (snapshots_in_flight_ > 0)
+            photon::thread_usleep(20 * 1000);
+        if (service_ && service_->api_server != nullptr) {
+            stop_api_server(service_->api_server);
+            service_->api_server = nullptr;
         }
         std::set<int> handled;
         for (const auto &kv : devices_)
@@ -359,16 +393,24 @@ public:
         devices_.clear();
         if (destroy_on_shutdown_)
             destroy_unmanaged_on_shutdown(handled);
+        if (service_) {
+            service_->on_snapshot_prepare = nullptr;
+            service_->on_snapshot_finish = nullptr;
+        }
     }
 
     int handle_request(photon::net::http::Request &req, photon::net::http::Response &resp,
                        std::string_view) override {
         std::string target(req.target());
-        std::string body = read_body(req);
+        std::string body, body_err;
+        int body_code = read_body(req, body, body_err);
         int code = 404;
         std::string msg = ublkd_msg_error("unknown endpoint: " + target);
 
-        if (target == "/v1/add" && req.verb() == photon::net::http::Verb::POST) {
+        if (body_code != 0) {
+            code = body_code;
+            msg = ublkd_msg_error(body_err);
+        } else if (target == "/v1/add" && req.verb() == photon::net::http::Verb::POST) {
             handle_add(body, code, msg);
         } else if (target == "/v1/del" && req.verb() == photon::net::http::Verb::POST) {
             handle_del(body, code, msg);
@@ -408,16 +450,26 @@ public:
     bool shutdown_requested = false;
 
 private:
-    static std::string read_body(photon::net::http::Request &req) {
-        std::string body;
+    // Returns 0 on success (including an empty body), 413 if oversized, or
+    // 400 on a short/failed read so callers never mistake errors for empty JSON.
+    static int read_body(photon::net::http::Request &req, std::string &body,
+                         std::string &err) {
+        body.clear();
         size_t n = req.body_size();
-        if (n == 0 || n > 64 * 1024) // requests are tiny; cap for safety
-            return body;
+        if (n == 0)
+            return 0;
+        if (n > 64 * 1024) { // requests are tiny; cap for safety
+            err = "request body exceeds 64 KiB limit";
+            return 413;
+        }
         body.resize(n);
         ssize_t r = req.read(&body[0], n);
-        if (r != (ssize_t)n)
+        if (r != (ssize_t)n) {
             body.clear();
-        return body;
+            err = "incomplete request body";
+            return 400;
+        }
+        return 0;
     }
 
     static const char *state_name(DevState state) {
@@ -471,8 +523,20 @@ private:
 
     int handle_snapshot_prepare(const std::string &config_path,
                                 const std::string &next_config_bytes) {
-        if (!state_store_)
+        if (shutting_down_) {
+            LOG_ERROR("ublkd: refusing snapshot during daemon shutdown (`)",
+                      config_path.c_str());
+            return -1;
+        }
+        if (next_config_bytes.size() > UBLKD_MAX_CONFIG_FILE_BYTES) {
+            LOG_ERROR("ublkd: refusing snapshot config exceeding 8 MiB limit (`)",
+                      config_path.c_str());
+            return -1;
+        }
+        if (!state_store_) {
+            snapshots_in_flight_++;
             return 0;
+        }
         for (auto &kv : devices_) {
             if (kv.second.mode_shared || kv.second.config != config_path)
                 continue;
@@ -490,12 +554,16 @@ private:
                           kv.first, serr.c_str());
                 return -1;
             }
+            snapshots_in_flight_++;
             return 0;
         }
+        snapshots_in_flight_++;
         return 0;
     }
 
     void handle_snapshot_finish(const std::string &config_path, bool committed) {
+        if (snapshots_in_flight_ > 0)
+            snapshots_in_flight_--;
         if (!state_store_)
             return;
         for (auto &kv : devices_) {
@@ -655,7 +723,22 @@ private:
 
         std::string stored_config = persistent_config_path(rreq.config, resolved);
         std::string config_sha256;
+        std::string expected_sha;
+        std::string expected_pending_sha;
         if (state_store_) {
+            UblkdStateRecord existing;
+            std::string lerr;
+            int lr = state_store_->load(rreq.dev_id, existing, lerr);
+            if (lr < 0) {
+                code = 500;
+                msg = ublkd_msg_error("failed to read persisted state for dev " +
+                                      std::to_string(rreq.dev_id) + ": " + lerr);
+                return;
+            }
+            if (lr == 0) {
+                expected_sha = existing.config_sha256;
+                expected_pending_sha = existing.pending_config_sha256;
+            }
             std::string herr;
             if (ublkd_sha256_file(stored_config, config_sha256, herr) != 0) {
                 code = 400;
@@ -668,6 +751,10 @@ private:
         UblkRecoverOpts ropts;
         ropts.dev_id = rreq.dev_id;
         ropts.image_config_path = stored_config;
+        ropts.expected_config_sha256 = expected_sha;
+        ropts.expected_pending_config_sha256 = expected_pending_sha;
+        std::string recovered_sha;
+        ropts.recovered_config_sha256 = &recovered_sha;
         ropts.cache_dir = cache_base_;
         ropts.expected_owner_flags = owner_flags_;
         ropts.timeout_sec =
@@ -703,7 +790,9 @@ private:
         auto &entry = devices_[id];
         entry.dev = std::move(dev);
         entry.config = stored_config;
-        entry.config_sha256 = std::move(config_sha256);
+        entry.config_sha256 =
+            !recovered_sha.empty() ? std::move(recovered_sha) : std::move(config_sha256);
+        entry.pending_config_sha256.clear();
         entry.mode_shared = shared;
         entry.refcount = shared ? rreq.refcount : 1;
         entry.pooled = false;
@@ -1329,6 +1418,8 @@ private:
     uint64_t owner_flags_ = 0;
     int recovery_timeout_sec_ = 60;
     bool destroy_on_shutdown_ = true;
+    bool shutting_down_ = false;
+    int snapshots_in_flight_ = 0;
     std::unique_ptr<UblkdStateStore> state_store_;
 };
 

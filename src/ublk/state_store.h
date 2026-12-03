@@ -51,7 +51,11 @@ struct UblkdStateRecord {
     int64_t created_at = 0;
 };
 
-// Compute lowercase hex SHA-256 of an in-memory buffer or bounded local file (<= 1 MiB).
+// Maximum config file size accepted for digest verification and snapshots
+// (matches MAX_CONFIG_BYTES in src/image_file.cpp).
+constexpr size_t UBLKD_MAX_CONFIG_FILE_BYTES = 8 * 1024 * 1024;
+
+// Compute lowercase hex SHA-256 of an in-memory buffer or bounded local file (<= 8 MiB).
 std::string ublkd_sha256_bytes(const std::string &data);
 int ublkd_sha256_file(const std::string &path, std::string &hex_out, std::string &err);
 
@@ -95,10 +99,18 @@ public:
     // Remove <dir_>/<dev_id>.json; ENOENT is treated as success.
     int remove(int dev_id, std::string &err);
 
+    // Load a single persisted record by dev_id.
+    // Returns 0 on success, 1 if the record does not exist (ENOENT), or -1 on
+    // read/parse/validation error.
+    int load(int dev_id, UblkdStateRecord &rec, std::string &err) const;
+
     // Load all valid <dev_id>.json records sorted by dev_id.
-    // Corrupt or mismatched entries are skipped and reported via warnings.
+    // Corrupt, unreadable, or mismatched entries are skipped, reported via
+    // warnings, and (when non-null) their filename dev_ids are recorded in
+    // skipped_ids so callers do not treat them as unrecorded orphans.
     int load_all(std::vector<UblkdStateRecord> &records,
-                 std::vector<std::string> &warnings) const;
+                 std::vector<std::string> &warnings,
+                 std::vector<int> *skipped_ids = nullptr) const;
 
 private:
     std::string record_path(int dev_id) const;

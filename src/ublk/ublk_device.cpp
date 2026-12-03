@@ -85,7 +85,15 @@ public:
     ssize_t preadv(const struct iovec *iov, int iovcnt, off_t offset) override {
         auto time_st = photon::now;
         uint64_t try_cnt = 0, sleep_period = 20UL * 1000;
+        auto aborting = [&]() {
+            return m_abort_read_retry != nullptr &&
+                   m_abort_read_retry->load(std::memory_order_acquire);
+        };
     again:
+        if (aborting()) {
+            errno = ECANCELED;
+            return -1;
+        }
         int64_t elapsed = static_cast<int64_t>(photon::now - time_st);
         if (elapsed > 7LL * 24 * 60 * 60 * 1000 * 1000 /*7days*/) {
             LOG_ERROR_RETURN(EIO, -1, "sure request timeout, offset: `", offset);
@@ -94,8 +102,7 @@ public:
         if (ret >= 0) {
             return ret;
         }
-        if (m_abort_read_retry != nullptr &&
-            m_abort_read_retry->load(std::memory_order_acquire)) {
+        if (aborting()) {
             errno = ECANCELED;
             return -1;
         }
@@ -104,7 +111,17 @@ public:
                       ret, try_cnt, errno);
         }
         try_cnt++;
-        photon::thread_usleep(sleep_period);
+        // Wake promptly on detach instead of sleeping through up to 30s backoff.
+        uint64_t remaining = sleep_period;
+        while (remaining > 0) {
+            if (aborting()) {
+                errno = ECANCELED;
+                return -1;
+            }
+            uint64_t step = std::min<uint64_t>(remaining, 100UL * 1000);
+            photon::thread_usleep(step);
+            remaining -= step;
+        }
         sleep_period = std::min(sleep_period * 2, 30UL * 1000 * 1000);
         goto again;
     }
@@ -1528,17 +1545,29 @@ UblkRecoverResult UblkDevice::recover(const UblkRecoverOpts &opts, std::string &
         cleanup_pre_start();
         return UblkRecoverResult::Mismatch;
     }
-    if (file_->read_only != kernel_ro || file_->block_size != kernel_bs ||
-        img_sectors != kernel_sectors) {
+    if (file_->read_only != kernel_ro || file_->block_size != kernel_bs) {
         err = "image geometry/mode mismatch for /dev/ublkb" +
               std::to_string(opts.dev_id) + ": image(ro=" +
               std::to_string(file_->read_only ? 1 : 0) + ",bs=" +
-              std::to_string(file_->block_size) + ",sectors=" +
-              std::to_string(img_sectors) + ") != kernel(ro=" +
+              std::to_string(file_->block_size) + ") != kernel(ro=" +
               std::to_string(kernel_ro ? 1 : 0) + ",bs=" +
-              std::to_string(kernel_bs) + ",sectors=" +
+              std::to_string(kernel_bs) + ")";
+        cleanup_pre_start();
+        return UblkRecoverResult::Mismatch;
+    }
+    if (img_sectors != kernel_sectors) {
+        err = "image capacity mismatch for /dev/ublkb" +
+              std::to_string(opts.dev_id) + ": image(sectors=" +
+              std::to_string(img_sectors) + ") != kernel(sectors=" +
               std::to_string(kernel_sectors) + ")";
         cleanup_pre_start();
+        // resize() grows the backing image before UBLK_U_CMD_UPDATE_SIZE.
+        // If a verified writable image is strictly larger than the kernel
+        // device, treat it as a retryable failure instead of deleting it.
+        if (!file_->read_only && !opts.expected_config_sha256.empty() &&
+            img_sectors > kernel_sectors) {
+            return UblkRecoverResult::Failed;
+        }
         return UblkRecoverResult::Mismatch;
     }
 

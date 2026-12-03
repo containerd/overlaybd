@@ -36,7 +36,6 @@ constexpr int UblkdStateRecord::CURRENT_VERSION;
 namespace {
 
 constexpr size_t kMaxStateFileBytes = 64 * 1024;
-constexpr size_t kMaxConfigFileBytes = 1024 * 1024;
 
 // Minimal FIPS 180-4 SHA-256 so state_store stays dependency-free in unit tests.
 class Sha256 {
@@ -318,8 +317,8 @@ int ublkd_sha256_file(const std::string &path, std::string &hex_out, std::string
         if (n == 0)
             break;
         total += static_cast<size_t>(n);
-        if (total > kMaxConfigFileBytes) {
-            err = "config file exceeds 1 MiB limit";
+        if (total > UBLKD_MAX_CONFIG_FILE_BYTES) {
+            err = "config file exceeds 8 MiB limit";
             close(fd);
             return -1;
         }
@@ -356,9 +355,9 @@ UblkdLocalBackingStatus ublkd_check_local_backing(const std::string &config_path
         }
         if (n == 0)
             break;
-        if (content.size() + static_cast<size_t>(n) > kMaxConfigFileBytes) {
+        if (content.size() + static_cast<size_t>(n) > UBLKD_MAX_CONFIG_FILE_BYTES) {
             close(fd);
-            err = "image config " + config_path + " exceeds 1 MiB limit";
+            err = "image config " + config_path + " exceeds 8 MiB limit";
             return UblkdLocalBackingStatus::Missing;
         }
         content.append(buf, static_cast<size_t>(n));
@@ -422,6 +421,14 @@ UblkdLocalBackingStatus ublkd_check_local_backing(const std::string &config_path
                     return st;
             }
         }
+        bool has_target = upper.HasMember("target") && upper["target"].IsString() &&
+                          upper["target"].GetStringLength() > 0;
+        if (has_target && upper.HasMember("gzipIndex") && upper["gzipIndex"].IsString() &&
+            upper["gzipIndex"].GetStringLength() > 0) {
+            auto st = check_file_present("upper gzipIndex", upper["gzipIndex"].GetString());
+            if (st != UblkdLocalBackingStatus::OK)
+                return st;
+        }
     }
 
     if (doc.HasMember("lowers") && doc["lowers"].IsArray()) {
@@ -431,14 +438,59 @@ UblkdLocalBackingStatus ublkd_check_local_backing(const std::string &config_path
             bool has_digest = layer.HasMember("digest") && layer["digest"].IsString() &&
                               layer["digest"].GetStringLength() > 0;
             if (!has_digest) {
-                for (const char *key : {"file", "dir"}) {
-                    if (layer.HasMember(key) && layer[key].IsString() &&
-                        layer[key].GetStringLength() > 0) {
-                        auto st = check_file_present("lower path", layer[key].GetString());
-                        if (st != UblkdLocalBackingStatus::OK)
-                            return st;
+                // Match ImageFile::open_localfile(): file and dir/{overlaybd.commit,
+                // .commit,overlaybd.sealed} are alternative candidates; any existing
+                // candidate satisfies the layer.
+                std::vector<std::string> candidates;
+                if (layer.HasMember("file") && layer["file"].IsString() &&
+                    layer["file"].GetStringLength() > 0) {
+                    candidates.push_back(layer["file"].GetString());
+                }
+                if (layer.HasMember("dir") && layer["dir"].IsString() &&
+                    layer["dir"].GetStringLength() > 0) {
+                    std::string dir = layer["dir"].GetString();
+                    candidates.push_back(dir + "/overlaybd.commit");
+                    candidates.push_back(dir + "/.commit");
+                    candidates.push_back(dir + "/overlaybd.sealed");
+                }
+                if (!candidates.empty()) {
+                    bool found = false;
+                    bool saw_transient = false;
+                    std::string last_err;
+                    for (const auto &cand : candidates) {
+                        std::string cerr;
+                        struct stat st;
+                        if (stat(cand.c_str(), &st) == 0) {
+                            found = true;
+                            break;
+                        }
+                        int e = errno;
+                        cerr = "missing local lower candidate " + cand + ": " + strerror(e);
+                        if (e != ENOENT && e != ENOTDIR) {
+                            saw_transient = true;
+                            last_err = cerr;
+                        } else if (last_err.empty()) {
+                            last_err = cerr;
+                        }
+                    }
+                    if (!found) {
+                        err = last_err;
+                        return saw_transient ? UblkdLocalBackingStatus::Transient
+                                             : UblkdLocalBackingStatus::Missing;
                     }
                 }
+            }
+            if (layer.HasMember("targetFile") && layer["targetFile"].IsString() &&
+                layer["targetFile"].GetStringLength() > 0) {
+                auto st = check_file_present("lower targetFile", layer["targetFile"].GetString());
+                if (st != UblkdLocalBackingStatus::OK)
+                    return st;
+            }
+            if (layer.HasMember("gzipIndex") && layer["gzipIndex"].IsString() &&
+                layer["gzipIndex"].GetStringLength() > 0) {
+                auto st = check_file_present("lower gzipIndex", layer["gzipIndex"].GetString());
+                if (st != UblkdLocalBackingStatus::OK)
+                    return st;
             }
         }
     }
@@ -623,10 +675,42 @@ int UblkdStateStore::remove(int dev_id, std::string &err) {
     return 0;
 }
 
+int UblkdStateStore::load(int dev_id, UblkdStateRecord &rec, std::string &err) const {
+    if (dev_id < 0) {
+        err = "invalid dev_id";
+        return -1;
+    }
+    std::string path = record_path(dev_id);
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT)
+            return 1;
+        err = "open " + path + ": " + strerror(errno);
+        return -1;
+    }
+    close(fd);
+    std::string content;
+    if (read_bounded_file(path, content, err) != 0)
+        return -1;
+    UblkdStateRecord parsed;
+    if (ublkd_state_parse(content, parsed, err) != 0)
+        return -1;
+    if (parsed.dev_id != dev_id) {
+        err = "state record dev_id " + std::to_string(parsed.dev_id) +
+              " != expected " + std::to_string(dev_id);
+        return -1;
+    }
+    rec = std::move(parsed);
+    return 0;
+}
+
 int UblkdStateStore::load_all(std::vector<UblkdStateRecord> &records,
-                              std::vector<std::string> &warnings) const {
+                              std::vector<std::string> &warnings,
+                              std::vector<int> *skipped_ids) const {
     records.clear();
     warnings.clear();
+    if (skipped_ids != nullptr)
+        skipped_ids->clear();
     DIR *dp = opendir(dir_.c_str());
     if (dp == nullptr) {
         if (errno == ENOENT)
@@ -635,7 +719,11 @@ int UblkdStateStore::load_all(std::vector<UblkdStateRecord> &records,
         return -1;
     }
     struct dirent *ent;
-    while ((ent = readdir(dp)) != nullptr) {
+    while (true) {
+        errno = 0;
+        ent = readdir(dp);
+        if (ent == nullptr)
+            break;
         if (ent->d_name[0] == '.')
             continue;
         int filename_id = -1;
@@ -648,22 +736,34 @@ int UblkdStateStore::load_all(std::vector<UblkdStateRecord> &records,
         std::string content, err;
         if (read_bounded_file(path, content, err) != 0) {
             warnings.push_back("skipping unreadable state file " + path + ": " + err);
+            if (skipped_ids != nullptr)
+                skipped_ids->push_back(filename_id);
             continue;
         }
         UblkdStateRecord rec;
         if (ublkd_state_parse(content, rec, err) != 0) {
             warnings.push_back("skipping corrupt state file " + path + ": " + err);
+            if (skipped_ids != nullptr)
+                skipped_ids->push_back(filename_id);
             continue;
         }
         if (rec.dev_id != filename_id) {
             warnings.push_back("skipping mismatched state file " + path +
                                ": dev_id " + std::to_string(rec.dev_id) +
                                " != filename " + std::to_string(filename_id));
+            if (skipped_ids != nullptr)
+                skipped_ids->push_back(filename_id);
             continue;
         }
         records.push_back(std::move(rec));
     }
+    int readdir_err = errno;
     closedir(dp);
+    if (readdir_err != 0) {
+        warnings.push_back("readdir failed for state dir " + dir_ + ": " +
+                           strerror(readdir_err));
+        return -1;
+    }
     std::sort(records.begin(), records.end(),
               [](const UblkdStateRecord &a, const UblkdStateRecord &b) {
                   return a.dev_id < b.dev_id;
