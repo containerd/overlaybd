@@ -73,6 +73,16 @@ static const char *recovery_mode_name(RecoveryMode mode) {
     }
 }
 
+// Orphan and shutdown sweeps must never delete UBLK_S_DEV_LIVE devices: on
+// shared-kernel multi-container hosts (e.g. Kind), another PID namespace's
+// live owner reports owner_pid 0 or an invisible PID, so kill(pid, 0) cannot
+// distinguish a live peer from a dead process.
+static bool is_sweepable_kernel_state(uint16_t state) {
+    return state == UBLK_S_DEV_QUIESCED ||
+           state == UBLK_S_DEV_FAIL_IO ||
+           state == UBLK_S_DEV_DEAD;
+}
+
 class UblkdServer : public photon::net::http::HTTPHandler {
 public:
     enum class DevState { running, resizing, stopping };
@@ -173,10 +183,9 @@ public:
             const auto &kinfo = kv.second;
             if (recorded_ids.count(id))
                 continue;
-            if (kinfo.state == UBLK_S_DEV_LIVE && kinfo.owner_pid > 0 &&
-                kinfo.owner_pid != (int)getpid() && kill(kinfo.owner_pid, 0) == 0) {
-                LOG_WARN("ublkd startup recovery: skipping unrecorded LIVE dev ` (pid `)",
-                         id, kinfo.owner_pid);
+            if (!is_sweepable_kernel_state(kinfo.state)) {
+                LOG_WARN("ublkd startup recovery: skipping unrecorded non-quiesced dev ` (state=`, pid=`)",
+                         id, (int)kinfo.state, kinfo.owner_pid);
                 continue;
             }
             LOG_INFO("ublkd startup recovery: sweeping unowned orphan dev ` (state=`)",
@@ -525,10 +534,7 @@ private:
         auto should_delete_kernel = [&](const UblkKernelDevInfo &kinfo) {
             if (!ublkd_flags_match_owner(kinfo.ublksrv_flags, owner_flags_))
                 return false;
-            if (kinfo.state == UBLK_S_DEV_LIVE && kinfo.owner_pid > 0 &&
-                kinfo.owner_pid != (int)getpid() && kill(kinfo.owner_pid, 0) == 0)
-                return false;
-            return true;
+            return is_sweepable_kernel_state(kinfo.state);
         };
 
         if (state_store_) {
@@ -831,9 +837,7 @@ private:
                 int kr = ublk_kernel_get_dev_info(id, kinfo);
                 if (kr == 0 &&
                     ublkd_flags_match_owner(kinfo.ublksrv_flags, owner_flags_) &&
-                    (kinfo.state == UBLK_S_DEV_QUIESCED ||
-                     kinfo.state == UBLK_S_DEV_FAIL_IO ||
-                     kinfo.state == UBLK_S_DEV_DEAD)) {
+                    is_sweepable_kernel_state(kinfo.state)) {
                     remove_persisted_entry(id);
                     ublk_kernel_async_delete_dev(id);
                     code = 200;
