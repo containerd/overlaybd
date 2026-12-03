@@ -625,6 +625,69 @@ TEST(state_store, sha256_file_matches_fips_vectors) {
     remove_dir_files(dir);
 }
 
+TEST(state_store, check_local_backing_classifies_missing_upper_and_config) {
+    std::string dir = make_temp_dir();
+    ASSERT_FALSE(dir.empty());
+
+    auto write_file_str = [&](const std::string &path, const std::string &data) {
+        std::ofstream f(path, std::ios::binary);
+        f.write(data.data(), static_cast<std::streamsize>(data.size()));
+        f.close();
+    };
+
+    std::string sha, err;
+    // Missing config file -> Missing (permanent).
+    EXPECT_EQ(ublkd_check_local_backing(dir + "/nope.json", sha, err),
+              UblkdLocalBackingStatus::Missing);
+
+    // Invalid JSON -> Missing (permanent).
+    std::string bad_cfg = dir + "/bad.json";
+    write_file_str(bad_cfg, "not json");
+    EXPECT_EQ(ublkd_check_local_backing(bad_cfg, sha, err),
+              UblkdLocalBackingStatus::Missing);
+
+    // RO config with remote digest lowers only -> OK.
+    std::string ro_cfg = dir + "/ro.json";
+    write_file_str(ro_cfg,
+                   R"({"repoBlobUrl":"https://r/blobs","lowers":[{"digest":"sha256:abc","size":10,"file":")" +
+                       dir + R"(/missing_pin"}]})");
+    EXPECT_EQ(ublkd_check_local_backing(ro_cfg, sha, err),
+              UblkdLocalBackingStatus::OK)
+        << err;
+    EXPECT_EQ(sha.size(), 64U);
+
+    // Purely local lower (no digest) missing -> Missing.
+    std::string local_lower_cfg = dir + "/local_lower.json";
+    write_file_str(local_lower_cfg,
+                   R"({"lowers":[{"file":")" + dir + R"(/absent_lower"}]})");
+    EXPECT_EQ(ublkd_check_local_backing(local_lower_cfg, sha, err),
+              UblkdLocalBackingStatus::Missing);
+
+    // RW config with createIfMissing=true: both upper files present -> OK;
+    // deleting either or both -> Missing (never silently recreated on recovery).
+    std::string data_path = dir + "/writable_data";
+    std::string index_path = dir + "/writable_index";
+    write_file_str(data_path, "d");
+    write_file_str(index_path, "i");
+    std::string rw_cfg = dir + "/rw.json";
+    write_file_str(rw_cfg,
+                   R"({"upper":{"data":")" + data_path + R"(","index":")" + index_path +
+                       R"(","createIfMissing":true,"vsize":1}})");
+    EXPECT_EQ(ublkd_check_local_backing(rw_cfg, sha, err),
+              UblkdLocalBackingStatus::OK)
+        << err;
+
+    unlink(data_path.c_str());
+    EXPECT_EQ(ublkd_check_local_backing(rw_cfg, sha, err),
+              UblkdLocalBackingStatus::Missing);
+
+    unlink(index_path.c_str());
+    EXPECT_EQ(ublkd_check_local_backing(rw_cfg, sha, err),
+              UblkdLocalBackingStatus::Missing);
+
+    remove_dir_files(dir);
+}
+
 TEST(state_store, save_load_remove_and_corrupt_tolerance) {
     std::string dir = make_temp_dir();
     ASSERT_FALSE(dir.empty());

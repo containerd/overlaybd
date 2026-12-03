@@ -116,8 +116,12 @@ std::vector<int> ublk_kernel_scan_dev_ids();
 // Non-blocking teardown for unrecoverable or orphaned devices. Tries
 // UBLK_U_CMD_DEL_DEV_ASYNC first; on kernels lacking it (e.g. Linux 6.6),
 // sends STOP_DEV immediately so openers receive EIO, then runs blocking
-// DEL_DEV on a detached background thread outside the daemon's WorkPool.
+// DEL_DEV on a detached background thread.
 void ublk_kernel_async_delete_dev(int dev_id);
+// Bounded-wait teardown for explicit destructive shutdown: tries
+// UBLK_U_CMD_DEL_DEV_ASYNC first, otherwise sends STOP_DEV and waits briefly
+// for DEL_DEV to finish before process exit (detaching only if still held).
+void ublk_kernel_delete_dev_bounded(int dev_id);
 
 class ImageService;
 class ImageFile;

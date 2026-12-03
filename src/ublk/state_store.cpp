@@ -319,6 +319,93 @@ int ublkd_sha256_file(const std::string &path, std::string &hex_out, std::string
     return 0;
 }
 
+UblkdLocalBackingStatus ublkd_check_local_backing(const std::string &config_path,
+                                                  std::string &sha256_out,
+                                                  std::string &err) {
+    int fd = open(config_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        err = "open image config " + config_path + ": " + strerror(e);
+        return (e == ENOENT || e == ENOTDIR) ? UblkdLocalBackingStatus::Missing
+                                             : UblkdLocalBackingStatus::Transient;
+    }
+    std::string content;
+    Sha256 hasher;
+    char buf[4096];
+    while (true) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            int e = errno;
+            close(fd);
+            err = "read image config " + config_path + ": " + strerror(e);
+            return (e == EISDIR) ? UblkdLocalBackingStatus::Missing
+                                 : UblkdLocalBackingStatus::Transient;
+        }
+        if (n == 0)
+            break;
+        if (content.size() + static_cast<size_t>(n) > kMaxConfigFileBytes) {
+            close(fd);
+            err = "image config " + config_path + " exceeds 1 MiB limit";
+            return UblkdLocalBackingStatus::Missing;
+        }
+        content.append(buf, static_cast<size_t>(n));
+        hasher.update(reinterpret_cast<const uint8_t *>(buf), static_cast<size_t>(n));
+    }
+    close(fd);
+    sha256_out = hasher.final_hex();
+
+    rapidjson::Document doc;
+    doc.Parse(content.c_str());
+    if (doc.HasParseError() || !doc.IsObject()) {
+        err = "image config " + config_path + " is not a valid JSON object";
+        return UblkdLocalBackingStatus::Missing;
+    }
+
+    auto check_file_present = [&](const char *kind, const std::string &p) -> UblkdLocalBackingStatus {
+        struct stat st;
+        if (stat(p.c_str(), &st) == 0)
+            return UblkdLocalBackingStatus::OK;
+        int e = errno;
+        err = std::string("missing local ") + kind + " " + p + ": " + strerror(e);
+        return (e == ENOENT || e == ENOTDIR) ? UblkdLocalBackingStatus::Missing
+                                             : UblkdLocalBackingStatus::Transient;
+    };
+
+    if (doc.HasMember("upper") && doc["upper"].IsObject()) {
+        const auto &upper = doc["upper"];
+        for (const char *key : {"data", "index", "target"}) {
+            if (upper.HasMember(key) && upper[key].IsString() &&
+                upper[key].GetStringLength() > 0) {
+                auto st = check_file_present("upper file", upper[key].GetString());
+                if (st != UblkdLocalBackingStatus::OK)
+                    return st;
+            }
+        }
+    }
+
+    if (doc.HasMember("lowers") && doc["lowers"].IsArray()) {
+        for (const auto &layer : doc["lowers"].GetArray()) {
+            if (!layer.IsObject())
+                continue;
+            bool has_digest = layer.HasMember("digest") && layer["digest"].IsString() &&
+                              layer["digest"].GetStringLength() > 0;
+            if (!has_digest) {
+                for (const char *key : {"file", "dir"}) {
+                    if (layer.HasMember(key) && layer[key].IsString() &&
+                        layer[key].GetStringLength() > 0) {
+                        auto st = check_file_present("lower path", layer[key].GetString());
+                        if (st != UblkdLocalBackingStatus::OK)
+                            return st;
+                    }
+                }
+            }
+        }
+    }
+    return UblkdLocalBackingStatus::OK;
+}
+
 uint64_t ublkd_make_owner_flags(const std::string &instance_seed) {
     uint32_t fp = fnv1a_32(instance_seed);
     return UBLKD_FLAG_MAGIC_VALUE | (static_cast<uint64_t>(fp) << 16);

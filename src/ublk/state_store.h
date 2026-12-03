@@ -53,6 +53,21 @@ struct UblkdStateRecord {
 // Compute lowercase hex SHA-256 of a bounded local config file (<= 1 MiB).
 int ublkd_sha256_file(const std::string &path, std::string &hex_out, std::string &err);
 
+enum class UblkdLocalBackingStatus {
+    OK = 0,
+    Missing,   // permanent local absence (ENOENT/ENOTDIR) or malformed JSON
+    Transient, // non-ENOENT read/stat error (retryable)
+};
+
+// Verify that an image config and its required local backing files (upper.data,
+// upper.index, upper.target, and purely local lower.file without a digest)
+// still exist before UBLK_F_USER_RECOVERY, and return the config's SHA-256.
+// This distinguishes permanent local-file deletion from transient errors and
+// prevents upper.createIfMissing=true from creating a blank upper on recovery.
+UblkdLocalBackingStatus ublkd_check_local_backing(const std::string &config_path,
+                                                  std::string &sha256_out,
+                                                  std::string &err);
+
 // Pure JSON helpers (unit-tested without photon or kernel ublk).
 std::string ublkd_state_serialize(const UblkdStateRecord &rec);
 int ublkd_state_parse(const std::string &json, UblkdStateRecord &rec, std::string &err);

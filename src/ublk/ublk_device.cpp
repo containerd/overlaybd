@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1041,6 +1042,32 @@ void ublk_kernel_async_delete_dev(int dev_id) {
     }).detach();
 }
 
+void ublk_kernel_delete_dev_bounded(int dev_id) {
+    int r = ublk_raw_ctrl_cmd(UBLK_U_CMD_DEL_DEV_ASYNC, dev_id, 0);
+    if (r == 0 || r == -ENODEV || r == -ENOENT) {
+        unlink_device_pidfile(dev_id);
+        LOG_INFO("ublk dev ` async delete queued (`)", dev_id, r);
+        return;
+    }
+    int sr = ublk_kernel_stop_dev(dev_id);
+    if (sr < 0 && sr != -ENODEV && sr != -ENOENT)
+        LOG_WARN("shutdown STOP_DEV(`) returned `", dev_id, sr);
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread del_thread([dev_id, done] {
+        int dr = ublk_kernel_del_dev(dev_id);
+        if (dr < 0 && dr != -ENODEV && dr != -ENOENT)
+            LOG_WARN("shutdown DEL_DEV(`) returned `", dev_id, dr);
+        unlink_device_pidfile(dev_id);
+        done->store(true, std::memory_order_release);
+    });
+    for (int i = 0; i < 20 && !done->load(std::memory_order_acquire); i++)
+        photon::thread_usleep(100 * 1000);
+    if (done->load(std::memory_order_acquire))
+        del_thread.join();
+    else
+        del_thread.detach();
+}
+
 // UBLK_F_UPDATE_SIZE support, probed once per process (GET_FEATURES itself
 // is 6.5+; on kernels without it the probe fails -> no support)
 static bool kernel_supports_update_size() {
@@ -1441,24 +1468,29 @@ UblkRecoverResult UblkDevice::recover(const UblkRecoverOpts &opts, std::string &
         return UblkRecoverResult::Failed;
     }
 
-    // Complete ALL fallible user-space setup (config identity verification, RW
-    // lock, image open, strict geometry and RO/RW verification) BEFORE calling
-    // START_USER_RECOVERY.
-    if (!opts.expected_config_sha256.empty()) {
-        std::string actual_sha, hash_err;
-        if (ublkd_sha256_file(opts.image_config_path, actual_sha, hash_err) != 0) {
-            err = "failed to hash image config " + opts.image_config_path +
-                  ": " + hash_err;
-            cleanup_pre_start();
-            return UblkRecoverResult::Failed;
-        }
-        if (actual_sha != opts.expected_config_sha256) {
-            err = "image config digest mismatch for /dev/ublkb" +
-                  std::to_string(opts.dev_id) + ": expected " +
-                  opts.expected_config_sha256 + ", got " + actual_sha;
-            cleanup_pre_start();
-            return UblkRecoverResult::Mismatch;
-        }
+    // Complete ALL fallible user-space setup (local backing & config identity
+    // verification, RW lock, image open, strict geometry and RO/RW checks)
+    // BEFORE calling START_USER_RECOVERY.
+    std::string actual_sha, backing_err;
+    auto backing_status =
+        ublkd_check_local_backing(opts.image_config_path, actual_sha, backing_err);
+    if (backing_status == UblkdLocalBackingStatus::Missing) {
+        err = backing_err;
+        cleanup_pre_start();
+        return UblkRecoverResult::Unrecoverable;
+    }
+    if (backing_status == UblkdLocalBackingStatus::Transient) {
+        err = backing_err;
+        cleanup_pre_start();
+        return UblkRecoverResult::Failed;
+    }
+    if (!opts.expected_config_sha256.empty() &&
+        actual_sha != opts.expected_config_sha256) {
+        err = "image config digest mismatch for /dev/ublkb" +
+              std::to_string(opts.dev_id) + ": expected " +
+              opts.expected_config_sha256 + ", got " + actual_sha;
+        cleanup_pre_start();
+        return UblkRecoverResult::Mismatch;
     }
     UblkDeviceOpts rw_opts;
     rw_opts.image_config_path = opts.image_config_path;

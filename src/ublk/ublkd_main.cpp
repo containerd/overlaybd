@@ -187,7 +187,10 @@ public:
                     if (--pending == 0)
                         all_done.signal(1);
                 });
-                bool want_shared = (rec.mode == "shared") && shared_devices_enabled_;
+                // Preserve persisted shared lease semantics (mode + refcount)
+                // across restarts even if --enable-shared-devices is omitted:
+                // that flag gates NEW shared acquisitions, not existing leases.
+                bool want_shared = (rec.mode == "shared");
                 auto dev = std::make_unique<UblkDevice>(service_);
                 UblkRecoverOpts ropts;
                 ropts.dev_id = rec.dev_id;
@@ -221,10 +224,6 @@ public:
                     return;
                 }
 
-                char resolved[PATH_MAX];
-                if (want_shared && realpath(rec.config.c_str(), resolved) == nullptr)
-                    want_shared = false;
-
                 auto &entry = devices_[rec.dev_id];
                 entry.dev = std::move(dev);
                 entry.config = rec.config;
@@ -238,14 +237,9 @@ public:
                 entry.pooled = false;
                 entry.pool_slot = -1;
                 entry.created_at = rec.created_at;
-                if (want_shared)
+                char resolved[PATH_MAX];
+                if (want_shared && realpath(rec.config.c_str(), resolved) != nullptr)
                     shared_[resolved] = rec.dev_id;
-                if (rec.mode == "shared" && !want_shared) {
-                    std::string serr;
-                    if (persist_entry(rec.dev_id, entry, serr) != 0)
-                        LOG_WARN("ublkd startup recovery: failed updating mode for dev `: `",
-                                 rec.dev_id, serr.c_str());
-                }
                 recovered++;
             });
         }
@@ -289,6 +283,14 @@ public:
     }
 
     ~UblkdServer() {
+        std::set<int> handled;
+        for (const auto &kv : devices_)
+            handled.insert(kv.first);
+        for (const auto &p : pool_idle_) {
+            if (p.dev && p.dev->dev_id() >= 0)
+                handled.insert(p.dev->dev_id());
+        }
+
         // Always stop and delete idle pool placeholder devices so they never
         // linger as QUIESCED orphans eating up ublks_max slots.
         for (auto &p : pool_idle_)
@@ -320,6 +322,8 @@ public:
         }
         pool_idle_.clear();
         devices_.clear();
+        if (destroy_on_shutdown_)
+            destroy_unmanaged_on_shutdown(handled);
     }
 
     int handle_request(photon::net::http::Request &req, photon::net::http::Response &resp,
@@ -429,12 +433,64 @@ private:
         return state_store_->save(rec, err);
     }
 
-    void remove_persisted_entry(int id) {
+    bool remove_persisted_entry(int id) {
         if (!state_store_)
-            return;
+            return true;
         std::string err;
-        if (state_store_->remove(id, err) != 0)
+        if (state_store_->remove(id, err) != 0) {
             LOG_WARN("ublkd: failed to remove state for dev `: `", id, err.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    // On explicit destructive shutdown (POST /v1/shutdown {"detach":false}),
+    // also remove any remaining persisted state records and delete own-tag
+    // kernel devices not already torn down above (such as devices preserved
+    // after a transient startup recovery failure).
+    void destroy_unmanaged_on_shutdown(std::set<int> handled) {
+        auto should_delete_kernel = [&](const UblkKernelDevInfo &kinfo) {
+            if (!ublkd_flags_match_owner(kinfo.ublksrv_flags, owner_flags_))
+                return false;
+            if (kinfo.state == UBLK_S_DEV_LIVE && kinfo.owner_pid > 0 &&
+                kinfo.owner_pid != (int)getpid() && kill(kinfo.owner_pid, 0) == 0)
+                return false;
+            return true;
+        };
+
+        if (state_store_) {
+            std::vector<UblkdStateRecord> rem_records;
+            std::vector<std::string> rem_warnings;
+            state_store_->load_all(rem_records, rem_warnings);
+            for (const auto &rec : rem_records) {
+                remove_persisted_entry(rec.dev_id);
+                if (handled.count(rec.dev_id))
+                    continue;
+                UblkKernelDevInfo kinfo;
+                if (ublk_kernel_get_dev_info(rec.dev_id, kinfo) == 0 &&
+                    should_delete_kernel(kinfo)) {
+                    LOG_INFO("ublkd shutdown: deleting unrecovered dev ` (state=`)",
+                             rec.dev_id, (int)kinfo.state);
+                    ublk_kernel_delete_dev_bounded(rec.dev_id);
+                }
+                handled.insert(rec.dev_id);
+            }
+        }
+        if (owner_flags_ != 0) {
+            for (int id : ublk_kernel_scan_dev_ids()) {
+                if (handled.count(id))
+                    continue;
+                UblkKernelDevInfo kinfo;
+                if (ublk_kernel_get_dev_info(id, kinfo) != 0)
+                    continue;
+                if (!should_delete_kernel(kinfo))
+                    continue;
+                LOG_INFO("ublkd shutdown: deleting unmanaged own-tag dev ` (state=`)",
+                         id, (int)kinfo.state);
+                remove_persisted_entry(id);
+                ublk_kernel_delete_dev_bounded(id);
+            }
+        }
     }
 
     void handle_shutdown(const std::string &body, int &code, std::string &msg) {
@@ -1006,10 +1062,11 @@ private:
         }
         DevEntry entry = std::move(it->second);
         devices_.erase(it);
-        remove_persisted_entry(id);
-        // last reference (or an exclusive lease): back to the pool if it came
-        // from there and can be recycled safely, otherwise tear it down
-        if (entry.pooled && return_to_pool(id, entry)) {
+        bool state_removed = remove_persisted_entry(id);
+        // last reference (or an exclusive lease): back to the pool only if the
+        // persisted state was removed, otherwise tear the device down so a
+        // crash while idle can never resurrect the released tenant's mapping.
+        if (entry.pooled && state_removed && return_to_pool(id, entry)) {
             code = 200;
             msg = ublkd_msg_released(0);
             LOG_INFO("ublkd: released /dev/ublkb` back to the pool", id);
