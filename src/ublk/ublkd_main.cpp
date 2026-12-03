@@ -81,6 +81,7 @@ public:
         std::unique_ptr<UblkDevice> dev;
         std::string config;
         std::string config_sha256;
+        std::string pending_config_sha256;
         DevState state = DevState::running;
         bool mode_shared = false; // acquired shared (refcounted) vs add/exclusive
         int refcount = 1;         // meaningful when mode_shared
@@ -101,6 +102,15 @@ public:
         recovery_timeout_sec_ = timeout_sec > 0 ? timeout_sec : 60;
         state_store_ = std::move(state_store);
         destroy_on_shutdown_ = (mode == RecoveryMode::off);
+        if (service_ && state_store_) {
+            service_->on_snapshot_prepare = [this](const std::string &cfg,
+                                                   const std::string &next_bytes) {
+                return handle_snapshot_prepare(cfg, next_bytes);
+            };
+            service_->on_snapshot_finish = [this](const std::string &cfg, bool committed) {
+                handle_snapshot_finish(cfg, committed);
+            };
+        }
     }
 
     bool recovery_enabled() const {
@@ -196,6 +206,9 @@ public:
                 ropts.dev_id = rec.dev_id;
                 ropts.image_config_path = rec.config;
                 ropts.expected_config_sha256 = rec.config_sha256;
+                ropts.expected_pending_config_sha256 = rec.pending_config_sha256;
+                std::string recovered_sha;
+                ropts.recovered_config_sha256 = &recovered_sha;
                 ropts.cache_dir = cache_base_;
                 ropts.expected_owner_flags = owner_flags_;
                 ropts.timeout_sec = recovery_timeout_sec_;
@@ -227,11 +240,13 @@ public:
                 auto &entry = devices_[rec.dev_id];
                 entry.dev = std::move(dev);
                 entry.config = rec.config;
-                entry.config_sha256 = rec.config_sha256;
+                entry.config_sha256 =
+                    !recovered_sha.empty() ? recovered_sha : rec.config_sha256;
                 if (entry.config_sha256.empty()) {
                     std::string herr;
                     ublkd_sha256_file(rec.config, entry.config_sha256, herr);
                 }
+                entry.pending_config_sha256.clear();
                 entry.mode_shared = want_shared;
                 entry.refcount = want_shared ? std::max(1, rec.refcount) : 1;
                 entry.pooled = false;
@@ -240,6 +255,13 @@ public:
                 char resolved[PATH_MAX];
                 if (want_shared && realpath(rec.config.c_str(), resolved) != nullptr)
                     shared_[resolved] = rec.dev_id;
+                if (!rec.pending_config_sha256.empty() ||
+                    entry.config_sha256 != rec.config_sha256) {
+                    std::string serr;
+                    if (persist_entry(rec.dev_id, entry, serr) != 0)
+                        LOG_WARN("ublkd startup recovery: failed updating config digest for dev `: `",
+                                 rec.dev_id, serr.c_str());
+                }
                 recovered++;
             });
         }
@@ -283,6 +305,10 @@ public:
     }
 
     ~UblkdServer() {
+        if (service_) {
+            service_->on_snapshot_prepare = nullptr;
+            service_->on_snapshot_finish = nullptr;
+        }
         std::set<int> handled;
         for (const auto &kv : devices_)
             handled.insert(kv.first);
@@ -425,12 +451,59 @@ private:
         rec.dev_id = id;
         rec.config = entry.config;
         rec.config_sha256 = entry.config_sha256;
+        rec.pending_config_sha256 = entry.pending_config_sha256;
         rec.mode = entry.mode_shared ? "shared" : "exclusive";
         rec.refcount = entry.mode_shared ? entry.refcount : 1;
         rec.queue_depth = entry.dev->queue_depth();
         rec.writable = entry.dev->writable();
         rec.created_at = entry.created_at;
         return state_store_->save(rec, err);
+    }
+
+    int handle_snapshot_prepare(const std::string &config_path,
+                                const std::string &next_config_bytes) {
+        if (!state_store_)
+            return 0;
+        for (auto &kv : devices_) {
+            if (kv.second.mode_shared || kv.second.config != config_path)
+                continue;
+            if (kv.second.state == DevState::stopping) {
+                LOG_ERROR("ublkd: refusing snapshot on stopping dev ` (`)",
+                          kv.first, config_path.c_str());
+                return -1;
+            }
+            std::string prev_pending = kv.second.pending_config_sha256;
+            kv.second.pending_config_sha256 = ublkd_sha256_bytes(next_config_bytes);
+            std::string serr;
+            if (persist_entry(kv.first, kv.second, serr) != 0) {
+                kv.second.pending_config_sha256 = std::move(prev_pending);
+                LOG_ERROR("ublkd: failed to persist pending snapshot digest for dev `: `",
+                          kv.first, serr.c_str());
+                return -1;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    void handle_snapshot_finish(const std::string &config_path, bool committed) {
+        if (!state_store_)
+            return;
+        for (auto &kv : devices_) {
+            if (kv.second.mode_shared || kv.second.config != config_path)
+                continue;
+            if (kv.second.pending_config_sha256.empty())
+                return;
+            if (committed)
+                kv.second.config_sha256 = std::move(kv.second.pending_config_sha256);
+            kv.second.pending_config_sha256.clear();
+            std::string serr;
+            if (persist_entry(kv.first, kv.second, serr) != 0) {
+                LOG_WARN("ublkd: failed to update persisted digest after snapshot for dev `: `",
+                         kv.first, serr.c_str());
+            }
+            return;
+        }
     }
 
     bool remove_persisted_entry(int id) {

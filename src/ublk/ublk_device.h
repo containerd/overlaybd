@@ -63,6 +63,10 @@ struct UblkRecoverOpts {
     int dev_id = -1;
     std::string image_config_path;
     std::string expected_config_sha256; // optional; verified before START_USER_RECOVERY
+    // Optional alternate digest accepted when recovering right after a live
+    // snapshot renamed the config before post-commit state refresh completed.
+    std::string expected_pending_config_sha256;
+    std::string *recovered_config_sha256 = nullptr; // optional out: actual config SHA-256
     std::string cache_dir;              // RW lock base directory
     uint64_t expected_owner_flags = 0;
     int timeout_sec = 60;

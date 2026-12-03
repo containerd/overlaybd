@@ -199,6 +199,11 @@ int validate_record(const UblkdStateRecord &rec, std::string &err) {
         err = "invalid config_sha256";
         return -1;
     }
+    if (!rec.pending_config_sha256.empty() &&
+        !is_valid_sha256_hex(rec.pending_config_sha256)) {
+        err = "invalid pending_config_sha256";
+        return -1;
+    }
     if (rec.mode != "exclusive" && rec.mode != "shared") {
         err = "mode must be 'exclusive' or 'shared'";
         return -1;
@@ -285,6 +290,12 @@ int read_bounded_file(const std::string &path, std::string &out, std::string &er
 }
 
 } // namespace
+
+std::string ublkd_sha256_bytes(const std::string &data) {
+    Sha256 hasher;
+    hasher.update(reinterpret_cast<const uint8_t *>(data.data()), data.size());
+    return hasher.final_hex();
+}
 
 int ublkd_sha256_file(const std::string &path, std::string &hex_out, std::string &err) {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -373,9 +384,37 @@ UblkdLocalBackingStatus ublkd_check_local_backing(const std::string &config_path
                                              : UblkdLocalBackingStatus::Transient;
     };
 
+    // If both live-snapshot journals exist, ImageFile::create_snapshot() may
+    // have moved upper.data out of the way before crashing; defer upper.data
+    // absence to ImageFile::recover_pending_snapshot() instead of deleting the
+    // device as permanently missing.
+    auto journal_exists = [&](const std::string &p, bool &exists) -> bool {
+        struct stat st;
+        if (lstat(p.c_str(), &st) == 0) {
+            exists = true;
+            return true;
+        }
+        int e = errno;
+        if (e == ENOENT || e == ENOTDIR) {
+            exists = false;
+            return true;
+        }
+        err = "stat snapshot journal " + p + ": " + strerror(e);
+        return false;
+    };
+    bool has_pending_snap = false;
+    bool has_undo_snap = false;
+    if (!journal_exists(config_path + ".snapshot", has_pending_snap) ||
+        !journal_exists(config_path + ".snapshot.undo", has_undo_snap)) {
+        return UblkdLocalBackingStatus::Transient;
+    }
+    bool pending_snapshot_undo = has_pending_snap && has_undo_snap;
+
     if (doc.HasMember("upper") && doc["upper"].IsObject()) {
         const auto &upper = doc["upper"];
         for (const char *key : {"data", "index", "target"}) {
+            if (pending_snapshot_undo && strcmp(key, "data") == 0)
+                continue;
             if (upper.HasMember(key) && upper[key].IsString() &&
                 upper[key].GetStringLength() > 0) {
                 auto st = check_file_present("upper file", upper[key].GetString());
@@ -427,6 +466,9 @@ std::string ublkd_state_serialize(const UblkdStateRecord &rec) {
     doc.AddMember("config", rapidjson::Value(rec.config.c_str(), a), a);
     if (!rec.config_sha256.empty())
         doc.AddMember("config_sha256", rapidjson::Value(rec.config_sha256.c_str(), a), a);
+    if (!rec.pending_config_sha256.empty())
+        doc.AddMember("pending_config_sha256",
+                      rapidjson::Value(rec.pending_config_sha256.c_str(), a), a);
     doc.AddMember("mode", rapidjson::Value(rec.mode.c_str(), a), a);
     doc.AddMember("refcount", rec.refcount, a);
     doc.AddMember("queue_depth", rec.queue_depth, a);
@@ -478,6 +520,13 @@ int ublkd_state_parse(const std::string &json, UblkdStateRecord &rec, std::strin
             return -1;
         }
         parsed.config_sha256 = doc["config_sha256"].GetString();
+    }
+    if (doc.HasMember("pending_config_sha256")) {
+        if (!doc["pending_config_sha256"].IsString()) {
+            err = "invalid field: pending_config_sha256";
+            return -1;
+        }
+        parsed.pending_config_sha256 = doc["pending_config_sha256"].GetString();
     }
     parsed.mode = doc["mode"].GetString();
     parsed.refcount = doc["refcount"].GetInt();

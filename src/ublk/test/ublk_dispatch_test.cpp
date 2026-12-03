@@ -681,11 +681,56 @@ TEST(state_store, check_local_backing_classifies_missing_upper_and_config) {
     EXPECT_EQ(ublkd_check_local_backing(rw_cfg, sha, err),
               UblkdLocalBackingStatus::Missing);
 
+    // Uncommitted live-snapshot move: when BOTH <cfg>.snapshot and
+    // <cfg>.snapshot.undo exist, missing upper.data is expected and deferred
+    // to ImageFile::recover_pending_snapshot(). A single journal is not enough.
+    std::string snap_journal = rw_cfg + ".snapshot";
+    std::string undo_journal = rw_cfg + ".snapshot.undo";
+    write_file_str(snap_journal, "{}");
+    EXPECT_EQ(ublkd_check_local_backing(rw_cfg, sha, err),
+              UblkdLocalBackingStatus::Missing);
+    write_file_str(undo_journal, data_path + "\n" + dir + "/moved\n");
+    EXPECT_EQ(ublkd_check_local_backing(rw_cfg, sha, err),
+              UblkdLocalBackingStatus::OK)
+        << err;
+    unlink(snap_journal.c_str());
+    unlink(undo_journal.c_str());
+
     unlink(index_path.c_str());
     EXPECT_EQ(ublkd_check_local_backing(rw_cfg, sha, err),
               UblkdLocalBackingStatus::Missing);
 
     remove_dir_files(dir);
+}
+
+TEST(state_store, pending_config_sha256_roundtrip_and_bytes_hash) {
+    EXPECT_EQ(ublkd_sha256_bytes("abc"),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    UblkdStateRecord rec;
+    rec.dev_id = 3;
+    rec.config = "/tmp/cfg.json";
+    rec.config_sha256 =
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    rec.pending_config_sha256 =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    std::string json = ublkd_state_serialize(rec);
+    EXPECT_NE(json.find("pending_config_sha256"), std::string::npos);
+
+    UblkdStateRecord parsed;
+    std::string err;
+    ASSERT_EQ(ublkd_state_parse(json, parsed, err), 0) << err;
+    EXPECT_EQ(parsed.config_sha256, rec.config_sha256);
+    EXPECT_EQ(parsed.pending_config_sha256, rec.pending_config_sha256);
+
+    rec.pending_config_sha256.clear();
+    EXPECT_EQ(ublkd_state_serialize(rec).find("pending_config_sha256"),
+              std::string::npos);
+
+    std::string bad_json =
+        R"({"version":1,"dev_id":3,"config":"/tmp/cfg.json","mode":"exclusive","refcount":1,"pending_config_sha256":"not-hex"})";
+    EXPECT_EQ(ublkd_state_parse(bad_json, parsed, err), -1);
 }
 
 TEST(state_store, save_load_remove_and_corrupt_tolerance) {

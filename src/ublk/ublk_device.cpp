@@ -1484,14 +1484,20 @@ UblkRecoverResult UblkDevice::recover(const UblkRecoverOpts &opts, std::string &
         cleanup_pre_start();
         return UblkRecoverResult::Failed;
     }
-    if (!opts.expected_config_sha256.empty() &&
-        actual_sha != opts.expected_config_sha256) {
-        err = "image config digest mismatch for /dev/ublkb" +
-              std::to_string(opts.dev_id) + ": expected " +
-              opts.expected_config_sha256 + ", got " + actual_sha;
-        cleanup_pre_start();
-        return UblkRecoverResult::Mismatch;
+    if (!opts.expected_config_sha256.empty()) {
+        bool matches = (actual_sha == opts.expected_config_sha256) ||
+                       (!opts.expected_pending_config_sha256.empty() &&
+                        actual_sha == opts.expected_pending_config_sha256);
+        if (!matches) {
+            err = "image config digest mismatch for /dev/ublkb" +
+                  std::to_string(opts.dev_id) + ": expected " +
+                  opts.expected_config_sha256 + ", got " + actual_sha;
+            cleanup_pre_start();
+            return UblkRecoverResult::Mismatch;
+        }
     }
+    if (opts.recovered_config_sha256 != nullptr)
+        *opts.recovered_config_sha256 = actual_sha;
     UblkDeviceOpts rw_opts;
     rw_opts.image_config_path = opts.image_config_path;
     rw_opts.cache_dir = opts.cache_dir;

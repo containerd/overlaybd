@@ -42,15 +42,17 @@ struct UblkdStateRecord {
     int version = CURRENT_VERSION;
     int dev_id = -1;
     std::string config;
-    std::string config_sha256; // optional 64-hex SHA-256 of config file contents
-    std::string mode = "exclusive"; // "exclusive" | "shared"
+    std::string config_sha256;         // optional 64-hex SHA-256 of config file contents
+    std::string pending_config_sha256; // optional next config SHA-256 while live snapshot commits
+    std::string mode = "exclusive";    // "exclusive" | "shared"
     int refcount = 1;
     int queue_depth = 128;
     bool writable = false;
     int64_t created_at = 0;
 };
 
-// Compute lowercase hex SHA-256 of a bounded local config file (<= 1 MiB).
+// Compute lowercase hex SHA-256 of an in-memory buffer or bounded local file (<= 1 MiB).
+std::string ublkd_sha256_bytes(const std::string &data);
 int ublkd_sha256_file(const std::string &path, std::string &hex_out, std::string &err);
 
 enum class UblkdLocalBackingStatus {
