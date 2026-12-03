@@ -42,12 +42,16 @@ struct UblkdStateRecord {
     int version = CURRENT_VERSION;
     int dev_id = -1;
     std::string config;
+    std::string config_sha256; // optional 64-hex SHA-256 of config file contents
     std::string mode = "exclusive"; // "exclusive" | "shared"
     int refcount = 1;
     int queue_depth = 128;
     bool writable = false;
     int64_t created_at = 0;
 };
+
+// Compute lowercase hex SHA-256 of a bounded local config file (<= 1 MiB).
+int ublkd_sha256_file(const std::string &path, std::string &hex_out, std::string &err);
 
 // Pure JSON helpers (unit-tested without photon or kernel ublk).
 std::string ublkd_state_serialize(const UblkdStateRecord &rec);

@@ -1441,8 +1441,25 @@ UblkRecoverResult UblkDevice::recover(const UblkRecoverOpts &opts, std::string &
         return UblkRecoverResult::Failed;
     }
 
-    // Complete ALL fallible user-space setup (RW lock, image open, strict
-    // geometry and RO/RW verification) BEFORE calling START_USER_RECOVERY.
+    // Complete ALL fallible user-space setup (config identity verification, RW
+    // lock, image open, strict geometry and RO/RW verification) BEFORE calling
+    // START_USER_RECOVERY.
+    if (!opts.expected_config_sha256.empty()) {
+        std::string actual_sha, hash_err;
+        if (ublkd_sha256_file(opts.image_config_path, actual_sha, hash_err) != 0) {
+            err = "failed to hash image config " + opts.image_config_path +
+                  ": " + hash_err;
+            cleanup_pre_start();
+            return UblkRecoverResult::Failed;
+        }
+        if (actual_sha != opts.expected_config_sha256) {
+            err = "image config digest mismatch for /dev/ublkb" +
+                  std::to_string(opts.dev_id) + ": expected " +
+                  opts.expected_config_sha256 + ", got " + actual_sha;
+            cleanup_pre_start();
+            return UblkRecoverResult::Mismatch;
+        }
+    }
     UblkDeviceOpts rw_opts;
     rw_opts.image_config_path = opts.image_config_path;
     rw_opts.cache_dir = opts.cache_dir;

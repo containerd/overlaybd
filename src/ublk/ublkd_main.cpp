@@ -80,6 +80,7 @@ public:
     struct DevEntry {
         std::unique_ptr<UblkDevice> dev;
         std::string config;
+        std::string config_sha256;
         DevState state = DevState::running;
         bool mode_shared = false; // acquired shared (refcounted) vs add/exclusive
         int refcount = 1;         // meaningful when mode_shared
@@ -191,6 +192,7 @@ public:
                 UblkRecoverOpts ropts;
                 ropts.dev_id = rec.dev_id;
                 ropts.image_config_path = rec.config;
+                ropts.expected_config_sha256 = rec.config_sha256;
                 ropts.cache_dir = cache_base_;
                 ropts.expected_owner_flags = owner_flags_;
                 ropts.timeout_sec = recovery_timeout_sec_;
@@ -201,10 +203,19 @@ public:
                 if (rres != UblkRecoverResult::OK) {
                     LOG_ERROR("ublkd startup recovery: dev ` (`) failed: `",
                               rec.dev_id, rec.config.c_str(), rerr.c_str());
-                    remove_persisted_entry(rec.dev_id);
-                    if (rres != UblkRecoverResult::NotFound &&
-                        rres != UblkRecoverResult::Conflict) {
+                    if (rres == UblkRecoverResult::NotFound) {
+                        remove_persisted_entry(rec.dev_id);
+                    } else if (rres == UblkRecoverResult::Unrecoverable ||
+                               rres == UblkRecoverResult::FatalPostStart ||
+                               rres == UblkRecoverResult::Mismatch) {
+                        remove_persisted_entry(rec.dev_id);
                         ublk_kernel_async_delete_dev(rec.dev_id);
+                    } else {
+                        // Transient pre-start failure (Failed) or Conflict: keep
+                        // state and kernel device intact for a later retry or
+                        // explicit POST /v1/recover or /v1/del.
+                        LOG_WARN("ublkd startup recovery: preserving state and kernel dev ` for retry",
+                                 rec.dev_id);
                     }
                     failed++;
                     return;
@@ -217,6 +228,11 @@ public:
                 auto &entry = devices_[rec.dev_id];
                 entry.dev = std::move(dev);
                 entry.config = rec.config;
+                entry.config_sha256 = rec.config_sha256;
+                if (entry.config_sha256.empty()) {
+                    std::string herr;
+                    ublkd_sha256_file(rec.config, entry.config_sha256, herr);
+                }
                 entry.mode_shared = want_shared;
                 entry.refcount = want_shared ? std::max(1, rec.refcount) : 1;
                 entry.pooled = false;
@@ -388,12 +404,23 @@ private:
         return true;
     }
 
+    // Preserve absolute caller paths verbatim so /v1/list matches callers using
+    // symlinked directories, while canonicalizing relative paths so startup
+    // recovery works even if the daemon restarts from a different cwd.
+    static std::string persistent_config_path(const std::string &requested,
+                                              const char *resolved) {
+        if (!requested.empty() && requested[0] == '/')
+            return requested;
+        return std::string(resolved);
+    }
+
     int persist_entry(int id, const DevEntry &entry, std::string &err) {
         if (!state_store_)
             return 0;
         UblkdStateRecord rec;
         rec.dev_id = id;
         rec.config = entry.config;
+        rec.config_sha256 = entry.config_sha256;
         rec.mode = entry.mode_shared ? "shared" : "exclusive";
         rec.refcount = entry.mode_shared ? entry.refcount : 1;
         rec.queue_depth = entry.dev->queue_depth();
@@ -491,10 +518,21 @@ private:
             adds_in_flight_.erase(resolved);
         });
 
+        std::string stored_config = persistent_config_path(rreq.config, resolved);
+        std::string config_sha256;
+        if (state_store_) {
+            std::string herr;
+            if (ublkd_sha256_file(stored_config, config_sha256, herr) != 0) {
+                code = 400;
+                msg = ublkd_msg_error("cannot hash image config " + stored_config +
+                                      ": " + herr);
+                return;
+            }
+        }
         auto dev = std::make_unique<UblkDevice>(service_);
         UblkRecoverOpts ropts;
         ropts.dev_id = rreq.dev_id;
-        ropts.image_config_path = rreq.config;
+        ropts.image_config_path = stored_config;
         ropts.cache_dir = cache_base_;
         ropts.expected_owner_flags = owner_flags_;
         ropts.timeout_sec =
@@ -529,7 +567,8 @@ private:
         int id = dev->dev_id();
         auto &entry = devices_[id];
         entry.dev = std::move(dev);
-        entry.config = rreq.config;
+        entry.config = stored_config;
+        entry.config_sha256 = std::move(config_sha256);
         entry.mode_shared = shared;
         entry.refcount = shared ? rreq.refcount : 1;
         entry.pooled = false;
@@ -540,15 +579,27 @@ private:
 
         std::string serr;
         if (persist_entry(id, entry, serr) != 0) {
-            LOG_ERROR("ublkd: recovered dev ` but failed to persist state: `",
+            // Do not leave an unpersisted device managed in --recovery=auto (it
+            // would be swept as an orphan on next crash); safely detach it back
+            // to QUIESCED without destroying the live block device.
+            LOG_ERROR("ublkd: recovered dev ` but failed to persist state: `; detaching",
                       id, serr.c_str());
+            if (shared)
+                shared_.erase(resolved);
+            DevEntry rollback = std::move(entry);
+            devices_.erase(id);
+            rollback.dev->detach_begin();
+            rollback.dev->detach_finish();
+            code = 500;
+            msg = ublkd_msg_error("failed to persist recovered device state: " + serr);
+            return;
         }
         code = 200;
         msg = ublkd_msg_acquired(id, "/dev/ublkb" + std::to_string(id),
                                  shared ? "shared" : "exclusive", entry.refcount);
         LOG_INFO("ublkd: recovered /dev/ublkb` mode ` refcount ` image `", id,
                  shared ? "shared" : "exclusive", entry.refcount,
-                 rreq.config.c_str());
+                 stored_config.c_str());
     }
 
     void handle_add(const std::string &body, int &code, std::string &msg) {
@@ -576,9 +627,21 @@ private:
             return;
         }
 
+        std::string stored_config = persistent_config_path(areq.config, resolved);
+        std::string config_sha256;
+        if (state_store_) {
+            std::string herr;
+            if (ublkd_sha256_file(stored_config, config_sha256, herr) != 0) {
+                adds_in_flight_.erase(resolved);
+                code = 400;
+                msg = ublkd_msg_error("cannot hash image config " + stored_config +
+                                      ": " + herr);
+                return;
+            }
+        }
         auto dev = std::make_unique<UblkDevice>(service_);
         UblkDeviceOpts opts;
-        opts.image_config_path = areq.config;
+        opts.image_config_path = stored_config;
         opts.dev_id = areq.dev_id;
         opts.queue_depth = areq.queue_depth;
         // cache tree is shared daemon-wide; cache_dir here only tells the
@@ -596,7 +659,8 @@ private:
         int id = dev->dev_id();
         auto &entry = devices_[id];
         entry.dev = std::move(dev);
-        entry.config = areq.config;
+        entry.config = stored_config;
+        entry.config_sha256 = std::move(config_sha256);
         entry.created_at = static_cast<int64_t>(std::time(nullptr));
         std::string serr;
         if (persist_entry(id, entry, serr) != 0) {
@@ -795,12 +859,25 @@ private:
         }
         adds_in_flight_.insert(resolved);
 
+        std::string stored_config = persistent_config_path(areq.config, resolved);
+        std::string config_sha256;
+        if (state_store_) {
+            std::string herr;
+            if (ublkd_sha256_file(stored_config, config_sha256, herr) != 0) {
+                adds_in_flight_.erase(resolved);
+                code = 400;
+                msg = ublkd_msg_error("cannot hash image config " + stored_config +
+                                      ": " + herr);
+                return;
+            }
+        }
+
         // warm pool fast path: exclusive leases may come from the pool
         std::unique_ptr<UblkDevice> dev;
         bool from_pool = false;
         int pool_slot = -1;
         if (!shared && pool_low_ > 0 && !pool_idle_.empty()) {
-            ImageFile *real = service_->create_image_file(areq.config.c_str(),
+            ImageFile *real = service_->create_image_file(stored_config.c_str(),
                                                          next_dev_tag());
             if (real == nullptr) {
                 adds_in_flight_.erase(resolved);
@@ -824,7 +901,7 @@ private:
         if (!from_pool) {
             dev = std::make_unique<UblkDevice>(service_);
             UblkDeviceOpts opts;
-            opts.image_config_path = areq.config;
+            opts.image_config_path = stored_config;
             opts.cache_dir = cache_base_;
             opts.enable_recovery = recovery_enabled();
             opts.ublksrv_flags = owner_flags_;
@@ -850,7 +927,8 @@ private:
         int id = dev->dev_id();
         auto &entry = devices_[id];
         entry.dev = std::move(dev);
-        entry.config = areq.config;
+        entry.config = stored_config;
+        entry.config_sha256 = std::move(config_sha256);
         entry.mode_shared = shared;
         entry.refcount = 1;
         entry.pooled = from_pool;
@@ -903,8 +981,12 @@ private:
         if (--it->second.refcount > 0) {
             std::string serr;
             if (persist_entry(id, it->second, serr) != 0) {
-                LOG_WARN("ublkd: failed to update refcount state for dev `: `",
-                         id, serr.c_str());
+                it->second.refcount++;
+                LOG_ERROR("ublkd: failed to update refcount state for dev `: `",
+                          id, serr.c_str());
+                code = 500;
+                msg = ublkd_msg_error("failed to persist device state: " + serr);
+                return;
             }
             code = 200;
             msg = ublkd_msg_released(it->second.refcount);

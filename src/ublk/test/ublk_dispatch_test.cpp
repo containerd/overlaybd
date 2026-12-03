@@ -552,6 +552,8 @@ TEST(state_store, serialize_and_parse_validation) {
     UblkdStateRecord in;
     in.dev_id = 12;
     in.config = "/var/lib/example/config.v1.json";
+    in.config_sha256 =
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     in.mode = "shared";
     in.refcount = 4;
     in.queue_depth = 64;
@@ -565,6 +567,7 @@ TEST(state_store, serialize_and_parse_validation) {
     EXPECT_EQ(out.version, UblkdStateRecord::CURRENT_VERSION);
     EXPECT_EQ(out.dev_id, 12);
     EXPECT_EQ(out.config, in.config);
+    EXPECT_EQ(out.config_sha256, in.config_sha256);
     EXPECT_EQ(out.mode, "shared");
     EXPECT_EQ(out.refcount, 4);
     EXPECT_EQ(out.queue_depth, 64);
@@ -589,6 +592,37 @@ TEST(state_store, serialize_and_parse_validation) {
                   R"({"version":1,"dev_id":-1,"config":"/c","mode":"exclusive","refcount":1})",
                   out, err),
               -1);
+    EXPECT_EQ(ublkd_state_parse(
+                  R"({"version":1,"dev_id":1,"config":"/c","config_sha256":"not-hex","mode":"exclusive","refcount":1})",
+                  out, err),
+              -1);
+}
+
+TEST(state_store, sha256_file_matches_fips_vectors) {
+    std::string dir = make_temp_dir();
+    ASSERT_FALSE(dir.empty());
+
+    auto write_and_hash = [&](const std::string &name, const std::string &data) {
+        std::string p = dir + "/" + name;
+        std::ofstream f(p, std::ios::binary);
+        f.write(data.data(), static_cast<std::streamsize>(data.size()));
+        f.close();
+        std::string hex, err;
+        EXPECT_EQ(ublkd_sha256_file(p, hex, err), 0) << err;
+        return hex;
+    };
+
+    EXPECT_EQ(write_and_hash("empty", ""),
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(write_and_hash("abc", "abc"),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_EQ(write_and_hash("two_blocks",
+                             "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+              "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+    std::string hex, err;
+    EXPECT_EQ(ublkd_sha256_file(dir + "/missing", hex, err), -1);
+    remove_dir_files(dir);
 }
 
 TEST(state_store, save_load_remove_and_corrupt_tolerance) {

@@ -62,10 +62,11 @@ enum class UblkRecoverResult {
 struct UblkRecoverOpts {
     int dev_id = -1;
     std::string image_config_path;
-    std::string cache_dir;           // RW lock base directory
+    std::string expected_config_sha256; // optional; verified before START_USER_RECOVERY
+    std::string cache_dir;              // RW lock base directory
     uint64_t expected_owner_flags = 0;
     int timeout_sec = 60;
-    bool require_readonly = false;   // reject writable images before START_RECOVERY
+    bool require_readonly = false;      // reject writable images before START_RECOVERY
 };
 
 // Check /dev/ublk-control and report a clear error if unusable.
