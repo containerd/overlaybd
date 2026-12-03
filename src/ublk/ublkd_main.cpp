@@ -21,6 +21,7 @@
 
 #include "ublk_device.h"
 #include "ublkd_protocol.h"
+#include "state_store.h"
 #include "pool_placeholder.h"
 #include "blkdev_hygiene.h"
 
@@ -28,22 +29,29 @@
 #include "../image_file.h"
 #include "../version.h"
 
+#include <ublk_cmd.h>
+
 #include <photon/common/alog.h>
+#include <photon/common/utility.h>
 #include <photon/io/signal.h>
 #include <photon/net/http/message.h>
 #include <photon/net/http/server.h>
 #include <photon/net/socket.h>
 #include <photon/photon.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <climits>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <vector>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -51,6 +59,19 @@
 #include "../tools/CLI11.hpp"
 
 #define UBLKD_DEFAULT_SOCK OVERLAYBD_UBLK_RUN_DIR "/ublkd.sock"
+
+enum class RecoveryMode { off, auto_mode, manual };
+
+static const char *recovery_mode_name(RecoveryMode mode) {
+    switch (mode) {
+    case RecoveryMode::auto_mode:
+        return "auto";
+    case RecoveryMode::manual:
+        return "manual";
+    default:
+        return "off";
+    }
+}
 
 class UblkdServer : public photon::net::http::HTTPHandler {
 public:
@@ -64,10 +85,162 @@ public:
         int refcount = 1;         // meaningful when mode_shared
         bool pooled = false;      // came from the warm pool, can be recycled
         int pool_slot = -1;       // which placeholder image to swap back in
+        int64_t created_at = 0;
     };
 
     UblkdServer(ImageService *service, std::string cache_base)
         : service_(service), cache_base_(std::move(cache_base)) {
+    }
+
+    void configure_recovery(RecoveryMode mode, uint64_t owner_flags,
+                            int timeout_sec,
+                            std::unique_ptr<UblkdStateStore> state_store) {
+        recovery_mode_ = mode;
+        owner_flags_ = owner_flags;
+        recovery_timeout_sec_ = timeout_sec > 0 ? timeout_sec : 60;
+        state_store_ = std::move(state_store);
+        destroy_on_shutdown_ = (mode == RecoveryMode::off);
+    }
+
+    bool recovery_enabled() const {
+        return recovery_mode_ != RecoveryMode::off;
+    }
+
+    // Reattach all persisted devices owned by this daemon instance and sweep
+    // any remaining own-tag QUIESCED/DEAD orphans (e.g. idle warm-pool slots
+    // left behind by SIGKILL/OOM). Runs before prewarm_pool() and socket bind.
+    void recover_on_startup() {
+        if (recovery_mode_ != RecoveryMode::auto_mode || !state_store_)
+            return;
+
+        auto t0 = std::chrono::steady_clock::now();
+        std::map<int, UblkKernelDevInfo> own_kernel;
+        std::vector<int> kernel_ids = ublk_kernel_scan_dev_ids();
+        for (int id : kernel_ids) {
+            UblkKernelDevInfo kinfo;
+            if (ublk_kernel_get_dev_info(id, kinfo) != 0)
+                continue;
+            if (ublkd_flags_match_owner(kinfo.ublksrv_flags, owner_flags_))
+                own_kernel[id] = kinfo;
+        }
+
+        std::vector<UblkdStateRecord> records;
+        std::vector<std::string> warnings;
+        if (state_store_->load_all(records, warnings) != 0) {
+            for (const auto &w : warnings)
+                LOG_ERROR("ublkd startup recovery: `", w.c_str());
+        } else {
+            for (const auto &w : warnings)
+                LOG_WARN("ublkd startup recovery: `", w.c_str());
+        }
+
+        std::set<int> recorded_ids;
+        std::vector<UblkdStateRecord> candidates;
+        int swept_orphans = 0;
+        for (const auto &rec : records) {
+            recorded_ids.insert(rec.dev_id);
+            auto kit = own_kernel.find(rec.dev_id);
+            if (kit == own_kernel.end()) {
+                LOG_INFO("ublkd startup recovery: removing stale state for absent dev `",
+                         rec.dev_id);
+                remove_persisted_entry(rec.dev_id);
+                continue;
+            }
+            if (kit->second.state == UBLK_S_DEV_DEAD) {
+                LOG_WARN("ublkd startup recovery: dev ` is DEAD, removing state and sweeping",
+                         rec.dev_id);
+                remove_persisted_entry(rec.dev_id);
+                ublk_kernel_async_delete_dev(rec.dev_id);
+                swept_orphans++;
+                continue;
+            }
+            candidates.push_back(rec);
+        }
+
+        for (const auto &kv : own_kernel) {
+            int id = kv.first;
+            const auto &kinfo = kv.second;
+            if (recorded_ids.count(id))
+                continue;
+            if (kinfo.state == UBLK_S_DEV_LIVE && kinfo.owner_pid > 0 &&
+                kinfo.owner_pid != (int)getpid() && kill(kinfo.owner_pid, 0) == 0) {
+                LOG_WARN("ublkd startup recovery: skipping unrecorded LIVE dev ` (pid `)",
+                         id, kinfo.owner_pid);
+                continue;
+            }
+            LOG_INFO("ublkd startup recovery: sweeping unowned orphan dev ` (state=`)",
+                     id, (int)kinfo.state);
+            ublk_kernel_async_delete_dev(id);
+            swept_orphans++;
+        }
+
+        int recovered = 0;
+        int failed = 0;
+        int pending = static_cast<int>(candidates.size());
+        photon::semaphore all_done;
+
+        for (const auto &rec : candidates) {
+            photon::thread_create11([this, rec, &recovered, &failed, &pending,
+                                     &all_done] {
+                DEFER({
+                    if (--pending == 0)
+                        all_done.signal(1);
+                });
+                bool want_shared = (rec.mode == "shared") && shared_devices_enabled_;
+                auto dev = std::make_unique<UblkDevice>(service_);
+                UblkRecoverOpts ropts;
+                ropts.dev_id = rec.dev_id;
+                ropts.image_config_path = rec.config;
+                ropts.cache_dir = cache_base_;
+                ropts.expected_owner_flags = owner_flags_;
+                ropts.timeout_sec = recovery_timeout_sec_;
+                ropts.require_readonly = want_shared;
+
+                std::string rerr;
+                UblkRecoverResult rres = dev->recover(ropts, rerr);
+                if (rres != UblkRecoverResult::OK) {
+                    LOG_ERROR("ublkd startup recovery: dev ` (`) failed: `",
+                              rec.dev_id, rec.config.c_str(), rerr.c_str());
+                    remove_persisted_entry(rec.dev_id);
+                    if (rres != UblkRecoverResult::NotFound &&
+                        rres != UblkRecoverResult::Conflict) {
+                        ublk_kernel_async_delete_dev(rec.dev_id);
+                    }
+                    failed++;
+                    return;
+                }
+
+                char resolved[PATH_MAX];
+                if (want_shared && realpath(rec.config.c_str(), resolved) == nullptr)
+                    want_shared = false;
+
+                auto &entry = devices_[rec.dev_id];
+                entry.dev = std::move(dev);
+                entry.config = rec.config;
+                entry.mode_shared = want_shared;
+                entry.refcount = want_shared ? std::max(1, rec.refcount) : 1;
+                entry.pooled = false;
+                entry.pool_slot = -1;
+                entry.created_at = rec.created_at;
+                if (want_shared)
+                    shared_[resolved] = rec.dev_id;
+                if (rec.mode == "shared" && !want_shared) {
+                    std::string serr;
+                    if (persist_entry(rec.dev_id, entry, serr) != 0)
+                        LOG_WARN("ublkd startup recovery: failed updating mode for dev `: `",
+                                 rec.dev_id, serr.c_str());
+                }
+                recovered++;
+            });
+        }
+        if (pending > 0)
+            all_done.wait(1);
+
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        LOG_INFO("ublkd: startup recovery complete: recovered=` failed=` swept_orphans=` elapsed=`ms",
+                 recovered, failed, swept_orphans, elapsed_ms);
     }
 
     // Shared read-only device leases: off unless enabled. When disabled,
@@ -100,16 +273,29 @@ public:
     }
 
     ~UblkdServer() {
-        // stop all devices in parallel: STOP first, join afterwards, so the
-        // total teardown time is about the slowest device instead of the sum
-        // (the bounded-DEL fallback costs 2s per device on backport kernels)
-        for (auto &kv : devices_)
-            kv.second.dev->stop();
+        // Always stop and delete idle pool placeholder devices so they never
+        // linger as QUIESCED orphans eating up ublks_max slots.
         for (auto &p : pool_idle_)
             p.dev->stop();
-        for (auto &kv : devices_) {
-            kv.second.dev->wait();
-            kv.second.dev->teardown();
+
+        bool detach_active = recovery_enabled() && !destroy_on_shutdown_;
+        if (detach_active) {
+            for (auto &kv : devices_)
+                kv.second.dev->detach_begin();
+            for (auto &kv : devices_)
+                kv.second.dev->detach_finish();
+        } else {
+            // stop all devices in parallel: STOP first, join afterwards, so the
+            // total teardown time is about the slowest device instead of the sum
+            // (the bounded-DEL fallback costs 2s per device on backport kernels)
+            for (auto &kv : devices_)
+                kv.second.dev->stop();
+            for (auto &kv : devices_) {
+                kv.second.dev->wait();
+                kv.second.dev->teardown();
+                if (destroy_on_shutdown_)
+                    remove_persisted_entry(kv.first);
+            }
         }
         for (auto &p : pool_idle_) {
             p.dev->wait();
@@ -139,6 +325,9 @@ public:
             handle_release(body, code, msg);
         } else if (target == "/v1/resize" && req.verb() == photon::net::http::Verb::POST) {
             handle_resize(body, code, msg);
+        } else if (target == "/v1/recover" &&
+                   req.verb() == photon::net::http::Verb::POST) {
+            handle_recover(body, code, msg);
         } else if (target == "/v1/list") {
             handle_list(code, msg);
         } else if (target == "/v1/pool") {
@@ -147,12 +336,10 @@ public:
                                  pool_size_gb_, pool_hits_, pool_misses_);
         } else if (target == "/v1/ping") {
             code = 200;
-            msg = ublkd_msg_ping(OVERLAYBD_VERSION);
+            msg = ublkd_msg_ping(OVERLAYBD_VERSION, recovery_mode_name(recovery_mode_));
         } else if (target == "/v1/shutdown" &&
                    req.verb() == photon::net::http::Verb::POST) {
-            code = 200;
-            msg = ublkd_msg_ok();
-            shutdown_requested = true;
+            handle_shutdown(body, code, msg);
         }
 
         resp.set_result(code);
@@ -201,6 +388,169 @@ private:
         return true;
     }
 
+    int persist_entry(int id, const DevEntry &entry, std::string &err) {
+        if (!state_store_)
+            return 0;
+        UblkdStateRecord rec;
+        rec.dev_id = id;
+        rec.config = entry.config;
+        rec.mode = entry.mode_shared ? "shared" : "exclusive";
+        rec.refcount = entry.mode_shared ? entry.refcount : 1;
+        rec.queue_depth = entry.dev->queue_depth();
+        rec.writable = entry.dev->writable();
+        rec.created_at = entry.created_at;
+        return state_store_->save(rec, err);
+    }
+
+    void remove_persisted_entry(int id) {
+        if (!state_store_)
+            return;
+        std::string err;
+        if (state_store_->remove(id, err) != 0)
+            LOG_WARN("ublkd: failed to remove state for dev `: `", id, err.c_str());
+    }
+
+    void handle_shutdown(const std::string &body, int &code, std::string &msg) {
+        UblkdShutdownRequest sreq;
+        std::string err;
+        if (ublkd_parse_shutdown(body, sreq, err) != 0) {
+            code = 400;
+            msg = ublkd_msg_error(err);
+            return;
+        }
+        if (sreq.has_detach) {
+            if (sreq.detach && !recovery_enabled()) {
+                code = 400;
+                msg = ublkd_msg_error(
+                    "detach shutdown requires --recovery=auto or --recovery=manual");
+                return;
+            }
+            destroy_on_shutdown_ = !sreq.detach;
+        } else {
+            destroy_on_shutdown_ = !recovery_enabled();
+        }
+        code = 200;
+        msg = ublkd_msg_ok();
+        shutdown_requested = true;
+    }
+
+    void handle_recover(const std::string &body, int &code, std::string &msg) {
+        if (!recovery_enabled()) {
+            code = 400;
+            msg = ublkd_msg_error(
+                "recovery is disabled (start daemon with --recovery=auto or --recovery=manual)");
+            return;
+        }
+        UblkdRecoverRequest rreq;
+        std::string err;
+        if (ublkd_parse_recover(body, rreq, err) != 0) {
+            code = 400;
+            msg = ublkd_msg_error(err);
+            return;
+        }
+        bool shared = (rreq.mode == "shared");
+        if (shared && !shared_devices_enabled_) {
+            code = 400;
+            msg = ublkd_msg_error("shared recovery requires --enable-shared-devices");
+            return;
+        }
+        char resolved[PATH_MAX];
+        if (realpath(rreq.config.c_str(), resolved) == nullptr) {
+            code = 400;
+            msg = ublkd_msg_error("image config " + rreq.config + ": " +
+                                  std::string(strerror(errno)));
+            return;
+        }
+        if (devices_.count(rreq.dev_id)) {
+            code = 409;
+            msg = ublkd_msg_error("device " + std::to_string(rreq.dev_id) +
+                                  " is already managed by this daemon");
+            return;
+        }
+        if (recovering_dev_ids_.count(rreq.dev_id)) {
+            code = 409;
+            msg = ublkd_msg_error("recovery of device " + std::to_string(rreq.dev_id) +
+                                  " is already in progress");
+            return;
+        }
+        if (shared && shared_.count(resolved)) {
+            code = 409;
+            msg = ublkd_msg_error("a shared device for this image is already managed");
+            return;
+        }
+        if (adds_in_flight_.count(resolved)) {
+            code = 409;
+            msg = ublkd_msg_error(
+                "an add/acquire/recover of this image is already in progress");
+            return;
+        }
+        recovering_dev_ids_.insert(rreq.dev_id);
+        adds_in_flight_.insert(resolved);
+        DEFER({
+            recovering_dev_ids_.erase(rreq.dev_id);
+            adds_in_flight_.erase(resolved);
+        });
+
+        auto dev = std::make_unique<UblkDevice>(service_);
+        UblkRecoverOpts ropts;
+        ropts.dev_id = rreq.dev_id;
+        ropts.image_config_path = rreq.config;
+        ropts.cache_dir = cache_base_;
+        ropts.expected_owner_flags = owner_flags_;
+        ropts.timeout_sec =
+            rreq.timeout_sec > 0 ? rreq.timeout_sec : recovery_timeout_sec_;
+        ropts.require_readonly = shared;
+
+        UblkRecoverResult rres = dev->recover(ropts, err);
+        if (rres != UblkRecoverResult::OK) {
+            if (rres == UblkRecoverResult::FatalPostStart) {
+                remove_persisted_entry(rreq.dev_id);
+                ublk_kernel_async_delete_dev(rreq.dev_id);
+            }
+            switch (rres) {
+            case UblkRecoverResult::NotFound:
+                code = 404;
+                break;
+            case UblkRecoverResult::Conflict:
+            case UblkRecoverResult::Unrecoverable:
+                code = 409;
+                break;
+            case UblkRecoverResult::Mismatch:
+                code = 400;
+                break;
+            default:
+                code = 500;
+                break;
+            }
+            msg = ublkd_msg_error(err);
+            return;
+        }
+
+        int id = dev->dev_id();
+        auto &entry = devices_[id];
+        entry.dev = std::move(dev);
+        entry.config = rreq.config;
+        entry.mode_shared = shared;
+        entry.refcount = shared ? rreq.refcount : 1;
+        entry.pooled = false;
+        entry.pool_slot = -1;
+        entry.created_at = static_cast<int64_t>(std::time(nullptr));
+        if (shared)
+            shared_[resolved] = id;
+
+        std::string serr;
+        if (persist_entry(id, entry, serr) != 0) {
+            LOG_ERROR("ublkd: recovered dev ` but failed to persist state: `",
+                      id, serr.c_str());
+        }
+        code = 200;
+        msg = ublkd_msg_acquired(id, "/dev/ublkb" + std::to_string(id),
+                                 shared ? "shared" : "exclusive", entry.refcount);
+        LOG_INFO("ublkd: recovered /dev/ublkb` mode ` refcount ` image `", id,
+                 shared ? "shared" : "exclusive", entry.refcount,
+                 rreq.config.c_str());
+    }
+
     void handle_add(const std::string &body, int &code, std::string &msg) {
         UblkdAddRequest areq;
         std::string err;
@@ -234,6 +584,8 @@ private:
         // cache tree is shared daemon-wide; cache_dir here only tells the
         // device where the cross-process RW image locks live
         opts.cache_dir = cache_base_;
+        opts.enable_recovery = recovery_enabled();
+        opts.ublksrv_flags = owner_flags_;
         int ret = dev->start(opts);
         adds_in_flight_.erase(resolved);
         if (ret != 0) {
@@ -245,6 +597,19 @@ private:
         auto &entry = devices_[id];
         entry.dev = std::move(dev);
         entry.config = areq.config;
+        entry.created_at = static_cast<int64_t>(std::time(nullptr));
+        std::string serr;
+        if (persist_entry(id, entry, serr) != 0) {
+            LOG_ERROR("ublkd: failed to persist state for dev `: `", id, serr.c_str());
+            DevEntry rollback = std::move(entry);
+            devices_.erase(id);
+            rollback.dev->stop();
+            rollback.dev->wait();
+            rollback.dev->teardown();
+            code = 500;
+            msg = ublkd_msg_error("failed to persist device state: " + serr);
+            return;
+        }
         code = 200;
         msg = ublkd_msg_added(id, "/dev/ublkb" + std::to_string(id));
         LOG_INFO("ublkd: added /dev/ublkb` image `", id, areq.config.c_str());
@@ -260,6 +625,31 @@ private:
         }
         auto it = devices_.find(id);
         if (it == devices_.end()) {
+            if (recovering_dev_ids_.count(id)) {
+                code = 409;
+                msg = ublkd_msg_error("device " + std::to_string(id) +
+                                      " is being recovered; retry");
+                return;
+            }
+            // In recovery modes, allow /v1/del to asynchronously sweep an
+            // unmanaged QUIESCED/DEAD device owned by this daemon instance.
+            if (recovery_enabled()) {
+                UblkKernelDevInfo kinfo;
+                int kr = ublk_kernel_get_dev_info(id, kinfo);
+                if (kr == 0 &&
+                    ublkd_flags_match_owner(kinfo.ublksrv_flags, owner_flags_) &&
+                    (kinfo.state == UBLK_S_DEV_QUIESCED ||
+                     kinfo.state == UBLK_S_DEV_FAIL_IO ||
+                     kinfo.state == UBLK_S_DEV_DEAD)) {
+                    remove_persisted_entry(id);
+                    ublk_kernel_async_delete_dev(id);
+                    code = 200;
+                    msg = ublkd_msg_ok();
+                    LOG_INFO("ublkd: queued async delete for unmanaged dev ` (state=`)",
+                             id, (int)kinfo.state);
+                    return;
+                }
+            }
             code = 404;
             msg = ublkd_msg_error("no such device: " + std::to_string(id));
             return;
@@ -283,6 +673,7 @@ private:
         it->second.state = DevState::stopping;
         DevEntry entry = std::move(it->second);
         devices_.erase(it);
+        remove_persisted_entry(id);
         entry.dev->stop();
         entry.dev->wait();
         entry.dev->teardown();
@@ -372,6 +763,13 @@ private:
                 auto dit = devices_.find(sit->second);
                 if (dit != devices_.end() && dit->second.state == DevState::running) {
                     dit->second.refcount++;
+                    std::string serr;
+                    if (persist_entry(sit->second, dit->second, serr) != 0) {
+                        dit->second.refcount--;
+                        code = 500;
+                        msg = ublkd_msg_error("failed to persist device state: " + serr);
+                        return;
+                    }
                     code = 200;
                     msg = ublkd_msg_acquired(sit->second,
                                              "/dev/ublkb" + std::to_string(sit->second),
@@ -428,6 +826,8 @@ private:
             UblkDeviceOpts opts;
             opts.image_config_path = areq.config;
             opts.cache_dir = cache_base_;
+            opts.enable_recovery = recovery_enabled();
+            opts.ublksrv_flags = owner_flags_;
             if (dev->start(opts) != 0) {
                 adds_in_flight_.erase(resolved);
                 code = 500;
@@ -455,8 +855,27 @@ private:
         entry.refcount = 1;
         entry.pooled = from_pool;
         entry.pool_slot = pool_slot;
+        entry.created_at = static_cast<int64_t>(std::time(nullptr));
         if (shared)
             shared_[resolved] = id;
+        std::string serr;
+        if (persist_entry(id, entry, serr) != 0) {
+            LOG_ERROR("ublkd: failed to persist state for dev `: `", id, serr.c_str());
+            if (shared)
+                shared_.erase(resolved);
+            DevEntry rollback = std::move(entry);
+            devices_.erase(id);
+            if (!rollback.pooled || !return_to_pool(id, rollback)) {
+                rollback.dev->stop();
+                rollback.dev->wait();
+                rollback.dev->teardown();
+                if (rollback.pooled)
+                    free_slots_.push_back(rollback.pool_slot);
+            }
+            code = 500;
+            msg = ublkd_msg_error("failed to persist device state: " + serr);
+            return;
+        }
         code = 200;
         msg = ublkd_msg_acquired(id, "/dev/ublkb" + std::to_string(id),
                                  shared ? "shared" : "exclusive", 1);
@@ -482,6 +901,11 @@ private:
         if (reject_if_busy(it->second, id, code, msg))
             return;
         if (--it->second.refcount > 0) {
+            std::string serr;
+            if (persist_entry(id, it->second, serr) != 0) {
+                LOG_WARN("ublkd: failed to update refcount state for dev `: `",
+                         id, serr.c_str());
+            }
             code = 200;
             msg = ublkd_msg_released(it->second.refcount);
             LOG_INFO("ublkd: release dev ` refcount `", id, it->second.refcount);
@@ -489,7 +913,9 @@ private:
         }
         // Recycling yields in stop() -> wait() and in the pool flush/swap;
         // reject overlaps, then remove this entry from devices_ so a reused
-        // dev_id cannot overwrite it.
+        // dev_id cannot overwrite it. Delete persisted state BEFORE returning
+        // to the pool or stopping so a crash mid-recycle never resurrects the
+        // released tenant's mapping.
         it->second.state = DevState::stopping;
         if (it->second.mode_shared) {
             char resolved[PATH_MAX];
@@ -498,6 +924,7 @@ private:
         }
         DevEntry entry = std::move(it->second);
         devices_.erase(it);
+        remove_persisted_entry(id);
         // last reference (or an exclusive lease): back to the pool if it came
         // from there and can be recycled safely, otherwise tear it down
         if (entry.pooled && return_to_pool(id, entry)) {
@@ -637,6 +1064,8 @@ private:
             UblkDeviceOpts opts;
             opts.image_config_path = ph_config;
             opts.cache_dir = cache_base_;
+            opts.enable_recovery = recovery_enabled();
+            opts.ublksrv_flags = owner_flags_;
             if (dev->start(opts) != 0) {
                 delete dev;
                 free_slots_.push_back(slot);
@@ -665,6 +1094,7 @@ private:
     std::map<std::string, int> shared_;
     // realpath'd image configs with an add in progress (UX guard, see above)
     std::set<std::string> adds_in_flight_;
+    std::set<int> recovering_dev_ids_;
     // warm pool: idle devices parked on placeholder images
     struct PooledDev {
         UblkDevice *dev;
@@ -679,6 +1109,11 @@ private:
     uint64_t pool_size_gb_ = 0;
     uint64_t pool_hits_ = 0, pool_misses_ = 0;
     uint64_t tag_seq_ = 0;
+    RecoveryMode recovery_mode_ = RecoveryMode::off;
+    uint64_t owner_flags_ = 0;
+    int recovery_timeout_sec_ = 60;
+    bool destroy_on_shutdown_ = true;
+    std::unique_ptr<UblkdStateStore> state_store_;
 };
 
 // entry-layer signal routing (same pattern & rationale as cli g_signal_device)
@@ -708,6 +1143,10 @@ int main(int argc, char **argv) {
     int pool_low = 0, pool_high = 0;
     uint64_t pool_size_gb = 0;
     bool enable_shared = false;
+    std::string recovery_opt = "off";
+    std::string state_dir;
+    int recovery_timeout = 60;
+    std::string instance_tag;
     app.add_flag("--enable-shared-devices", enable_shared,
                  "let /v1/acquire with mode=shared hand the SAME device to "
                  "every consumer of a read-only image (reference counted). "
@@ -723,8 +1162,39 @@ int main(int argc, char **argv) {
                    "warm pool: virtual size of pooled devices in GB; only images "
                    "of exactly this size (and matching block size, writable) can "
                    "be served from the pool");
+    app.add_option("--recovery", recovery_opt,
+                   "UBLK_F_USER_RECOVERY mode: off (default), auto (persist "
+                   "device registry in --state-dir and auto-recover on restart), "
+                   "or manual (graceful detach + external POST /v1/recover)");
+    app.add_option("--state-dir", state_dir,
+                   "device registry directory for --recovery=auto (default "
+                   "<cache-dir>/daemon/state)");
+    app.add_option("--recovery-timeout", recovery_timeout,
+                   "per-device timeout in seconds waiting for QUIESCED / EBUSY "
+                   "during recovery (1-600, default 60)");
+    app.add_option("--instance-tag", instance_tag,
+                   "instance identifier hashed into ublksrv_flags to isolate "
+                   "multiple overlaybd-ublkd instances on one host (default: "
+                   "canonical cache dir)");
     CLI11_PARSE(app, argc, argv);
 
+    RecoveryMode recovery_mode = RecoveryMode::off;
+    if (recovery_opt == "off") {
+        recovery_mode = RecoveryMode::off;
+    } else if (recovery_opt == "auto") {
+        recovery_mode = RecoveryMode::auto_mode;
+    } else if (recovery_opt == "manual") {
+        recovery_mode = RecoveryMode::manual;
+    } else {
+        fprintf(stderr,
+                "overlaybd-ublkd: --recovery must be 'off', 'auto', or 'manual' (got '%s')\n",
+                recovery_opt.c_str());
+        return 1;
+    }
+    if (recovery_timeout < 1 || recovery_timeout > 600) {
+        fprintf(stderr, "overlaybd-ublkd: --recovery-timeout must be between 1 and 600\n");
+        return 1;
+    }
     if (pool_low > 0 && pool_size_gb == 0) {
         fprintf(stderr, "overlaybd-ublkd: --pool-low requires --pool-size-gb\n");
         return 1;
@@ -732,6 +1202,13 @@ int main(int argc, char **argv) {
 
     if (ublk_check_control_dev() != 0)
         return 1;
+    if (recovery_mode != RecoveryMode::off && !ublk_kernel_supports_user_recovery()) {
+        fprintf(stderr,
+                "overlaybd-ublkd: --recovery=%s requested, but host kernel does not "
+                "support UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE\n",
+                recovery_opt.c_str());
+        return 1;
+    }
     mkdir(OVERLAYBD_UBLK_RUN_DIR, 0755);
 
     // daemon hygiene: park stdin on /dev/null so fd 0 can never be reused by
@@ -751,6 +1228,33 @@ int main(int argc, char **argv) {
     if (ublk_daemon_setup_cache(cache_dir, service_config, patched_config,
                                 cache_lock_fd) != 0)
         return 1;
+
+    std::string effective_cache =
+        cache_dir.empty() ? "/opt/overlaybd/ublk_cache" : cache_dir;
+    uint64_t owner_flags = 0;
+    std::unique_ptr<UblkdStateStore> state_store;
+    if (recovery_mode != RecoveryMode::off) {
+        std::string seed = instance_tag;
+        if (seed.empty()) {
+            char resolved_cache[PATH_MAX];
+            if (realpath(effective_cache.c_str(), resolved_cache) != nullptr)
+                seed = resolved_cache;
+            else
+                seed = effective_cache;
+        }
+        owner_flags = ublkd_make_owner_flags(seed);
+        if (recovery_mode == RecoveryMode::auto_mode) {
+            std::string effective_state =
+                state_dir.empty() ? (effective_cache + "/daemon/state") : state_dir;
+            state_store = std::make_unique<UblkdStateStore>(effective_state);
+            std::string serr;
+            if (state_store->init(serr) != 0) {
+                unlink(patched_config.c_str());
+                fprintf(stderr, "overlaybd-ublkd: %s\n", serr.c_str());
+                return 1;
+            }
+        }
+    }
 
     ImageConfigNS::GlobalConfig conf;
     conf.ParseJSON(patched_config);
@@ -777,9 +1281,19 @@ int main(int argc, char **argv) {
     auto *server = new UblkdServer(service, cache_dir);
     g_shutdown_flag = &server->shutdown_requested;
     server->enable_shared_devices(enable_shared);
+    server->configure_recovery(recovery_mode, owner_flags, recovery_timeout,
+                               std::move(state_store));
     LOG_INFO("shared read-only device leases: `",
              enable_shared ? "enabled" : "disabled (each shared acquire gets "
                                          "its own device)");
+    char owner_hex[32];
+    snprintf(owner_hex, sizeof(owner_hex), "0x%016llx",
+             (unsigned long long)owner_flags);
+    LOG_INFO("user recovery mode: ` (owner_flags=`, timeout=`s)",
+             recovery_mode_name(recovery_mode), owner_hex, recovery_timeout);
+    if (recovery_mode == RecoveryMode::auto_mode) {
+        server->recover_on_startup();
+    }
     if (pool_low > 0) {
         server->configure_pool(pool_low, pool_high, pool_size_gb);
         server->prewarm_pool();
@@ -808,7 +1322,8 @@ int main(int argc, char **argv) {
             server->maintain_pool();
     }
 
-    LOG_INFO("overlaybd-ublkd: draining devices and exiting");
+    LOG_INFO("overlaybd-ublkd: shutting down (recovery=`) and exiting",
+             recovery_mode_name(recovery_mode));
     sock->terminate();
     delete http;
     delete server; // parallel-stops and tears down every device

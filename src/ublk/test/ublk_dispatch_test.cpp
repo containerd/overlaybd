@@ -421,5 +421,232 @@ TEST(ublkd_protocol, responses_roundtrip) {
     EXPECT_NE(list.find(R"("state":"running")"), std::string::npos);
     EXPECT_NE(list.find(R"("mode":"shared")"), std::string::npos);
     EXPECT_NE(list.find(R"("refcount":3)"), std::string::npos);
+
+    auto ping_default = ublkd_msg_ping("1.0.0");
+    EXPECT_NE(ping_default.find(R"("version":"1.0.0")"), std::string::npos);
+    EXPECT_NE(ping_default.find(R"("recovery":"off")"), std::string::npos);
+
+    auto ping_auto = ublkd_msg_ping("1.0.0", "auto");
+    EXPECT_NE(ping_auto.find(R"("recovery":"auto")"), std::string::npos);
+}
+
+TEST(ublkd_protocol, parse_recover_valid_and_invalid) {
+    UblkdRecoverRequest defaults;
+    std::string err;
+    ASSERT_EQ(ublkd_parse_recover(
+                  R"({"dev_id":4,"config":"/tmp/rootfs.json","future":1})",
+                  defaults, err),
+              0);
+    EXPECT_EQ(defaults.dev_id, 4);
+    EXPECT_EQ(defaults.config, "/tmp/rootfs.json");
+    EXPECT_EQ(defaults.mode, "exclusive");
+    EXPECT_EQ(defaults.refcount, 1);
+    EXPECT_EQ(defaults.timeout_sec, 0);
+
+    UblkdRecoverRequest shared;
+    ASSERT_EQ(ublkd_parse_recover(
+                  R"({"dev_id":9,"config":"/tmp/ro.json","mode":"shared","refcount":3,"timeout_sec":90})",
+                  shared, err),
+              0);
+    EXPECT_EQ(shared.dev_id, 9);
+    EXPECT_EQ(shared.mode, "shared");
+    EXPECT_EQ(shared.refcount, 3);
+    EXPECT_EQ(shared.timeout_sec, 90);
+
+    UblkdRecoverRequest bad;
+    EXPECT_EQ(ublkd_parse_recover("not json", bad, err), -1);
+    EXPECT_EQ(ublkd_parse_recover(R"({"config":"/tmp/c"})", bad, err), -1);
+    EXPECT_EQ(ublkd_parse_recover(R"({"dev_id":-1,"config":"/tmp/c"})", bad, err), -1);
+    EXPECT_EQ(ublkd_parse_recover(R"({"dev_id":1,"config":""})", bad, err), -1);
+    EXPECT_EQ(ublkd_parse_recover(R"({"dev_id":1,"config":"/c","mode":"rw"})", bad, err), -1);
+    EXPECT_EQ(ublkd_parse_recover(
+                  R"({"dev_id":1,"config":"/c","mode":"exclusive","refcount":2})",
+                  bad, err),
+              -1);
+    EXPECT_EQ(ublkd_parse_recover(
+                  R"({"dev_id":1,"config":"/c","mode":"shared","refcount":0})",
+                  bad, err),
+              -1);
+    EXPECT_EQ(ublkd_parse_recover(
+                  R"({"dev_id":1,"config":"/c","timeout_sec":0})", bad, err),
+              -1);
+    EXPECT_EQ(ublkd_parse_recover(
+                  R"({"dev_id":1,"config":"/c","timeout_sec":601})", bad, err),
+              -1);
+}
+
+TEST(ublkd_protocol, parse_shutdown) {
+    UblkdShutdownRequest req;
+    std::string err;
+    ASSERT_EQ(ublkd_parse_shutdown("", req, err), 0);
+    EXPECT_FALSE(req.has_detach);
+
+    ASSERT_EQ(ublkd_parse_shutdown("{}", req, err), 0);
+    EXPECT_FALSE(req.has_detach);
+
+    ASSERT_EQ(ublkd_parse_shutdown(R"({"detach":false})", req, err), 0);
+    EXPECT_TRUE(req.has_detach);
+    EXPECT_FALSE(req.detach);
+
+    ASSERT_EQ(ublkd_parse_shutdown(R"({"detach":true})", req, err), 0);
+    EXPECT_TRUE(req.has_detach);
+    EXPECT_TRUE(req.detach);
+
+    EXPECT_EQ(ublkd_parse_shutdown("bad", req, err), -1);
+    EXPECT_EQ(ublkd_parse_shutdown(R"({"detach":"yes"})", req, err), -1);
+}
+
+// ---------------------------------------------------------------------------
+// state_store: ublksrv_flags tagging & atomic tmp+rename device registry
+// ---------------------------------------------------------------------------
+#include "../state_store.h"
+
+#include <cstdlib>
+#include <dirent.h>
+#include <fstream>
+#include <unistd.h>
+
+namespace {
+
+std::string make_temp_dir() {
+    char tmpl[] = "/tmp/ublkd-state-test-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    return dir != nullptr ? std::string(dir) : std::string();
+}
+
+void remove_dir_files(const std::string &dir) {
+    DIR *dp = opendir(dir.c_str());
+    if (dp != nullptr) {
+        struct dirent *ent;
+        while ((ent = readdir(dp)) != nullptr) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+                continue;
+            unlink((dir + "/" + ent->d_name).c_str());
+        }
+        closedir(dp);
+    }
+    rmdir(dir.c_str());
+}
+
+} // namespace
+
+TEST(state_store, owner_flags_isolation_and_low_bits_preserved) {
+    uint64_t a1 = ublkd_make_owner_flags("/var/cache/instance-a");
+    uint64_t a2 = ublkd_make_owner_flags("/var/cache/instance-a");
+    uint64_t b = ublkd_make_owner_flags("/var/cache/instance-b");
+
+    EXPECT_EQ(a1, a2);
+    EXPECT_NE(a1, b);
+    // Magic set in top 16 bits, lower 16 bits clear for libublksrv.
+    EXPECT_EQ(a1 & UBLKD_FLAG_MAGIC_MASK, UBLKD_FLAG_MAGIC_VALUE);
+    EXPECT_EQ(a1 & 0xFFFFULL, 0ULL);
+
+    // Matching ignores lower 16 libublksrv bits.
+    EXPECT_TRUE(ublkd_flags_match_owner(a1 | 0x6ULL, a1));
+    EXPECT_FALSE(ublkd_flags_match_owner(b, a1));
+    EXPECT_FALSE(ublkd_flags_match_owner(0, a1));
+    EXPECT_FALSE(ublkd_flags_match_owner(a1, 0)); // invalid expected owner
+}
+
+TEST(state_store, serialize_and_parse_validation) {
+    UblkdStateRecord in;
+    in.dev_id = 12;
+    in.config = "/var/lib/example/config.v1.json";
+    in.mode = "shared";
+    in.refcount = 4;
+    in.queue_depth = 64;
+    in.writable = false;
+    in.created_at = 1764729600;
+
+    std::string raw = ublkd_state_serialize(in);
+    UblkdStateRecord out;
+    std::string err;
+    ASSERT_EQ(ublkd_state_parse(raw, out, err), 0) << err;
+    EXPECT_EQ(out.version, UblkdStateRecord::CURRENT_VERSION);
+    EXPECT_EQ(out.dev_id, 12);
+    EXPECT_EQ(out.config, in.config);
+    EXPECT_EQ(out.mode, "shared");
+    EXPECT_EQ(out.refcount, 4);
+    EXPECT_EQ(out.queue_depth, 64);
+    EXPECT_FALSE(out.writable);
+    EXPECT_EQ(out.created_at, 1764729600);
+
+    // Reject invalid payloads.
+    EXPECT_EQ(ublkd_state_parse("not json", out, err), -1);
+    EXPECT_EQ(ublkd_state_parse(
+                  R"({"version":99,"dev_id":1,"config":"/c","mode":"exclusive","refcount":1})",
+                  out, err),
+              -1);
+    EXPECT_EQ(ublkd_state_parse(
+                  R"({"version":1,"dev_id":1,"config":"/c","mode":"exclusive","refcount":2})",
+                  out, err),
+              -1);
+    EXPECT_EQ(ublkd_state_parse(
+                  R"({"version":1,"dev_id":1,"config":"","mode":"exclusive","refcount":1})",
+                  out, err),
+              -1);
+    EXPECT_EQ(ublkd_state_parse(
+                  R"({"version":1,"dev_id":-1,"config":"/c","mode":"exclusive","refcount":1})",
+                  out, err),
+              -1);
+}
+
+TEST(state_store, save_load_remove_and_corrupt_tolerance) {
+    std::string dir = make_temp_dir();
+    ASSERT_FALSE(dir.empty());
+
+    UblkdStateStore store(dir + "/nested/state");
+    std::string err;
+    ASSERT_EQ(store.init(err), 0) << err;
+
+    UblkdStateRecord r7;
+    r7.dev_id = 7;
+    r7.config = "/tmp/rootfs-7.json";
+    r7.mode = "exclusive";
+    r7.refcount = 1;
+    r7.writable = true;
+
+    UblkdStateRecord r2;
+    r2.dev_id = 2;
+    r2.config = "/tmp/ro-2.json";
+    r2.mode = "shared";
+    r2.refcount = 3;
+    r2.writable = false;
+
+    ASSERT_EQ(store.save(r7, err), 0) << err;
+    ASSERT_EQ(store.save(r2, err), 0) << err;
+
+    // Overwrite dev 2 with updated refcount.
+    r2.refcount = 2;
+    ASSERT_EQ(store.save(r2, err), 0) << err;
+
+    // Inject corrupt, mismatched, temp, and stray entries.
+    {
+        std::ofstream(store.dir() + "/5.json") << "{broken json";
+        std::ofstream(store.dir() + "/9.json")
+            << R"({"version":1,"dev_id":10,"config":"/tmp/x.json","mode":"exclusive","refcount":1})";
+        std::ofstream(store.dir() + "/.7.json.tmp.999") << "partial";
+        std::ofstream(store.dir() + "/notes.txt") << "stray";
+    }
+
+    std::vector<UblkdStateRecord> loaded;
+    std::vector<std::string> warnings;
+    ASSERT_EQ(store.load_all(loaded, warnings), 0);
+    ASSERT_EQ(loaded.size(), 2u);
+    EXPECT_EQ(loaded[0].dev_id, 2);
+    EXPECT_EQ(loaded[0].refcount, 2);
+    EXPECT_EQ(loaded[1].dev_id, 7);
+    EXPECT_TRUE(loaded[1].writable);
+    EXPECT_EQ(warnings.size(), 3u); // corrupt 5.json, mismatched 9.json, stray notes.txt
+
+    ASSERT_EQ(store.remove(7, err), 0) << err;
+    ASSERT_EQ(store.remove(7, err), 0) << err; // idempotent ENOENT
+    ASSERT_EQ(store.load_all(loaded, warnings), 0);
+    ASSERT_EQ(loaded.size(), 1u);
+    EXPECT_EQ(loaded[0].dev_id, 2);
+
+    remove_dir_files(store.dir());
+    rmdir((dir + "/nested").c_str());
+    rmdir(dir.c_str());
 }
 
