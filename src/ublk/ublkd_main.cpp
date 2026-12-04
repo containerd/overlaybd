@@ -204,14 +204,24 @@ public:
         if (load_ret != 0) {
             LOG_WARN("ublkd startup recovery: skipping orphan sweep due to incomplete state enumeration");
         } else {
+            auto orphan_deadline =
+                std::chrono::steady_clock::now() +
+                std::chrono::seconds(
+                    std::max(15, std::min(recovery_timeout_sec_, 35)));
             for (const auto &kv : own_kernel) {
                 int id = kv.first;
                 const auto &kinfo = kv.second;
                 if (recorded_ids.count(id))
                     continue;
                 if (!is_sweepable_kernel_state(kinfo.state)) {
-                    LOG_WARN("ublkd startup recovery: skipping unrecorded non-quiesced dev ` (state=`, pid=`)",
+                    // Never delete UBLK_S_DEV_LIVE directly (could belong to a
+                    // live peer in another PID namespace), but watch it until
+                    // the kernel transitions dead-owner orphans to QUIESCED
+                    // (e.g. ~5s UBLK_DAEMON_MONITOR_PERIOD on Linux 6.6 after
+                    // a fast SIGKILL restart).
+                    LOG_INFO("ublkd startup recovery: deferring unrecorded LIVE dev ` (state=`, pid=`) for quiesce watch",
                              id, (int)kinfo.state, kinfo.owner_pid);
+                    pending_orphans_[id] = orphan_deadline;
                     continue;
                 }
                 LOG_INFO("ublkd startup recovery: sweeping unowned orphan dev ` (state=`)",
@@ -304,11 +314,15 @@ public:
         if (pending > 0)
             all_done.wait(1);
 
+        // Re-check deferred LIVE orphans once after candidate recovery so any
+        // dead warm-pool slots that already quiesced are freed before prewarm.
+        swept_orphans += sweep_pending_orphans(true);
+
         auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - t0)
                               .count();
-        LOG_INFO("ublkd: startup recovery complete: recovered=` failed=` swept_orphans=` elapsed=`ms",
-                 recovered, failed, swept_orphans, elapsed_ms);
+        LOG_INFO("ublkd: startup recovery complete: recovered=` failed=` swept_orphans=` deferred_orphans=` elapsed=`ms",
+                 recovered, failed, swept_orphans, (int)pending_orphans_.size(), elapsed_ms);
     }
 
     // Shared read-only device leases: off unless enabled. When disabled,
@@ -338,6 +352,14 @@ public:
     void maintain_pool() {
         if (pool_low_ > 0)
             refill_pool();
+    }
+
+    // Periodically recheck startup-deferred LIVE orphan candidates and sweep
+    // them once the kernel confirms transition to QUIESCED/FAIL_IO/DEAD.
+    void maintain_orphans() {
+        if (pending_orphans_.empty())
+            return;
+        sweep_pending_orphans(false);
     }
 
     ~UblkdServer() {
@@ -391,6 +413,7 @@ public:
         }
         pool_idle_.clear();
         devices_.clear();
+        pending_orphans_.clear();
         if (destroy_on_shutdown_)
             destroy_unmanaged_on_shutdown(handled);
         if (service_) {
@@ -583,6 +606,81 @@ private:
         }
     }
 
+    bool is_managed_dev_id(int id) const {
+        if (devices_.count(id) || recovering_dev_ids_.count(id))
+            return true;
+        for (const auto &p : pool_idle_) {
+            if (p.dev && p.dev->dev_id() == id)
+                return true;
+        }
+        return false;
+    }
+
+    int sweep_pending_orphans(bool force) {
+        if (pending_orphans_.empty())
+            return 0;
+        auto now = std::chrono::steady_clock::now();
+        if (!force && now < next_orphan_sweep_)
+            return 0;
+        next_orphan_sweep_ = now + std::chrono::milliseconds(500);
+
+        int swept = 0;
+        for (auto it = pending_orphans_.begin(); it != pending_orphans_.end();) {
+            int id = it->first;
+            auto deadline = it->second;
+            if (is_managed_dev_id(id)) {
+                it = pending_orphans_.erase(it);
+                continue;
+            }
+            if (state_store_) {
+                UblkdStateRecord rec;
+                std::string lerr;
+                // Only sweep if confirmed absent (1 = ENOENT); preserve if a
+                // record exists or cannot be read.
+                if (state_store_->load(id, rec, lerr) != 1) {
+                    it = pending_orphans_.erase(it);
+                    continue;
+                }
+            }
+            UblkKernelDevInfo kinfo;
+            int kr = ublk_kernel_get_dev_info(id, kinfo);
+            if (kr == -ENODEV || kr == -ENOENT) {
+                it = pending_orphans_.erase(it);
+                continue;
+            }
+            if (kr != 0) {
+                if (now >= deadline) {
+                    LOG_WARN("ublkd: stopping deferred orphan watch for dev ` (GET_DEV_INFO=`)",
+                             id, kr);
+                    it = pending_orphans_.erase(it);
+                } else {
+                    ++it;
+                }
+                continue;
+            }
+            if (!ublkd_flags_match_owner(kinfo.ublksrv_flags, owner_flags_)) {
+                it = pending_orphans_.erase(it);
+                continue;
+            }
+            if (is_sweepable_kernel_state(kinfo.state)) {
+                LOG_INFO("ublkd: sweeping deferred orphan dev ` (state=`)",
+                         id, (int)kinfo.state);
+                ublk_kernel_async_delete_dev(id);
+                swept++;
+                it = pending_orphans_.erase(it);
+                continue;
+            }
+            if (now >= deadline) {
+                LOG_WARN("ublkd: stopping deferred orphan watch for persistent LIVE dev ` (pid=`)",
+                         id, kinfo.owner_pid);
+                it = pending_orphans_.erase(it);
+                continue;
+            }
+            ++it;
+        }
+        return swept;
+    }
+
     bool remove_persisted_entry(int id) {
         if (!state_store_)
             return true;
@@ -715,6 +813,7 @@ private:
             return;
         }
         recovering_dev_ids_.insert(rreq.dev_id);
+        pending_orphans_.erase(rreq.dev_id);
         adds_in_flight_.insert(resolved);
         DEFER({
             recovering_dev_ids_.erase(rreq.dev_id);
@@ -881,6 +980,7 @@ private:
             return;
         }
         int id = dev->dev_id();
+        pending_orphans_.erase(id);
         auto &entry = devices_[id];
         entry.dev = std::move(dev);
         entry.config = stored_config;
@@ -1147,6 +1247,7 @@ private:
             return;
         }
         int id = dev->dev_id();
+        pending_orphans_.erase(id);
         auto &entry = devices_[id];
         entry.dev = std::move(dev);
         entry.config = stored_config;
@@ -1378,6 +1479,7 @@ private:
                          (int)pool_idle_.size());
                 return;
             }
+            pending_orphans_.erase(dev->dev_id());
             if ((int)pool_idle_.size() >= pool_high_) {
                 dev->stop();
                 dev->wait();
@@ -1400,6 +1502,9 @@ private:
     // realpath'd image configs with an add in progress (UX guard, see above)
     std::set<std::string> adds_in_flight_;
     std::set<int> recovering_dev_ids_;
+    // Startup-deferred unrecorded LIVE own-tag dev_ids -> watch deadline.
+    std::map<int, std::chrono::steady_clock::time_point> pending_orphans_;
+    std::chrono::steady_clock::time_point next_orphan_sweep_{};
     // warm pool: idle devices parked on placeholder images
     struct PooledDev {
         UblkDevice *dev;
@@ -1625,8 +1730,10 @@ int main(int argc, char **argv) {
     // as photon coroutines in this thread
     while (!server->shutdown_requested) {
         photon::thread_usleep(200 * 1000);
-        if (!server->shutdown_requested)
+        if (!server->shutdown_requested) {
+            server->maintain_orphans();
             server->maintain_pool();
+        }
     }
 
     LOG_INFO("overlaybd-ublkd: shutting down (recovery=`) and exiting",
