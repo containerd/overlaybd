@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 #include "version.h"
-#include "overlaybd/config_util.h"
+#include "overlaybd/utils/config_utils.h"
 
 namespace ImageConfigNS {
 const uint32_t IOENGINE_IOURING = 3;
@@ -199,6 +199,7 @@ struct LogConfig : public ConfigUtils::Config {
 struct PrefetchConfig : public ConfigUtils::Config {
     APPCFG_CLASS
 
+    APPCFG_PARA(enable, bool, true);
     APPCFG_PARA(concurrency, int, 16);
 };
 
@@ -242,6 +243,60 @@ struct GlobalConfig : public ConfigUtils::Config {
     APPCFG_PARA(userAgent, std::string, OVERLAYBD_VERSION);
     APPCFG_PARA(serviceConfig, ServiceConfig);
 };
+
+inline void apply_cli_mode(GlobalConfig &conf, const std::string &workspace) {
+    if (!conf.IsObject())
+        return;
+    // The compatibility branch in ImageService::read_global_config_and_set()
+    // reads the top-level logLevel only while logConfig.logPath is empty.
+    bool legacy_log = !conf.HasMember("logConfig") || !conf["logConfig"].IsObject() ||
+                      !conf["logConfig"].HasMember("logPath") ||
+                      !conf["logConfig"]["logPath"].IsString() ||
+                      conf["logConfig"]["logPath"].GetStringLength() == 0;
+    static const ConfigUtils::DaemonOnly kDisable[] = {
+        {"/prefetchConfig/enable"},
+        {"/download/enable"},
+        {"/serviceConfig/enable"},
+        {"/exporterConfig/enable"},
+    };
+    static const ConfigUtils::WorkspacePath kPaths[] = {
+        {"/cacheConfig/cacheDir", "registry_cache"},
+        {"/registryCacheDir", "registry_cache"},
+        {"/gzipCacheConfig/cacheDir", "gzip_cache"},
+        {"/logConfig/logPath", "overlaybd.log"},
+        {"/logPath", "overlaybd.log"},
+        {"/auditPath", "audit.log"},
+    };
+    ConfigUtils::apply_daemon_only(conf, kDisable, sizeof(kDisable) / sizeof(kDisable[0]));
+    ConfigUtils::apply_workspace_paths(conf, kPaths, sizeof(kPaths) / sizeof(kPaths[0]),
+                                       workspace);
+    if (legacy_log) {
+        // Effective legacy level: the top-level value or its default of 1.
+        uint32_t level = 1;
+        if (conf.HasMember("logLevel") && conf["logLevel"].IsUint())
+            level = conf["logLevel"].GetUint();
+        auto &alloc = conf.GetAllocator();
+        auto &log_config = conf["logConfig"];
+        while (log_config.RemoveMember("logLevel")) {
+        }
+        rapidjson::Value value(level);
+        log_config.AddMember("logLevel", value, alloc);
+    }
+}
+
+inline void apply_cli_mode(ImageConfig &conf, const std::string &workspace) {
+    if (!conf.IsObject())
+        return;
+    static const ConfigUtils::DaemonOnly kDisable[] = {
+        {"/download/enable"},
+    };
+    static const ConfigUtils::WorkspacePath kPaths[] = {
+        {"/resultFile", "result"},
+    };
+    ConfigUtils::apply_daemon_only(conf, kDisable, sizeof(kDisable) / sizeof(kDisable[0]));
+    ConfigUtils::apply_workspace_paths(conf, kPaths, sizeof(kPaths) / sizeof(kPaths[0]),
+                                       workspace);
+}
 
 struct AuthConfig : public ConfigUtils::Config {
     APPCFG_CLASS
