@@ -1556,6 +1556,7 @@ UblkRecoverResult UblkDevice::recover(const UblkRecoverOpts &opts, std::string &
         return UblkRecoverResult::Mismatch;
     }
     if (img_sectors != kernel_sectors) {
+        const bool img_ro = file_->read_only;
         err = "image capacity mismatch for /dev/ublkb" +
               std::to_string(opts.dev_id) + ": image(sectors=" +
               std::to_string(img_sectors) + ") != kernel(sectors=" +
@@ -1564,7 +1565,7 @@ UblkRecoverResult UblkDevice::recover(const UblkRecoverOpts &opts, std::string &
         // resize() grows the backing image before UBLK_U_CMD_UPDATE_SIZE.
         // If a verified writable image is strictly larger than the kernel
         // device, treat it as a retryable failure instead of deleting it.
-        if (!file_->read_only && !opts.expected_config_sha256.empty() &&
+        if (!img_ro && !opts.expected_config_sha256.empty() &&
             img_sectors > kernel_sectors) {
             return UblkRecoverResult::Failed;
         }
