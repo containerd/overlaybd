@@ -72,6 +72,7 @@ public:
     ApiServer *api_server = nullptr;
 
 private:
+    IFileSystem *select_remote_fs(bool *accel_enabled = nullptr);
     int read_global_config_and_set();
     std::pair<std::string, std::string> reload_auth(const char *remote_path);
     void set_result_file(std::string &filename, std::string &data);

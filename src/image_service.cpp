@@ -569,7 +569,7 @@ int ImageService::init() {
     return 0;
 }
 
-bool ImageService::enable_acceleration() {
+IFileSystem *ImageService::select_remote_fs(bool *accel_enabled) {
     auto conf = global_conf.p2pConfig();
     if (!conf.enable()) {
         std::lock_guard<std::mutex> lock(m_accel_mtx);
@@ -577,7 +577,9 @@ bool ImageService::enable_acceleration() {
             ((RegistryFS *)(global_fs.underlay_registryfs))->setAccelerateAddress();
             global_fs.remote_fs = global_fs.cached_fs;
         }
-        return false;
+        if (accel_enabled)
+            *accel_enabled = false;
+        return global_fs.cached_fs;
     }
     // Probe outside m_accel_mtx: check_accelerate_url() yields in Photon network I/O.
     bool accel = check_accelerate_url(conf.address());
@@ -585,12 +587,22 @@ bool ImageService::enable_acceleration() {
     if (accel) {
         ((RegistryFS *)global_fs.underlay_registryfs)->setAccelerateAddress(conf.address().c_str());
         global_fs.remote_fs = global_fs.srcfs;
-        return true;
+        if (accel_enabled)
+            *accel_enabled = true;
+        return global_fs.srcfs;
     } else {
         ((RegistryFS *)(global_fs.underlay_registryfs))->setAccelerateAddress();
         global_fs.remote_fs = global_fs.cached_fs;
-        return false;
+        if (accel_enabled)
+            *accel_enabled = false;
+        return global_fs.cached_fs;
     }
+}
+
+bool ImageService::enable_acceleration() {
+    bool accel = false;
+    select_remote_fs(&accel);
+    return accel;
 }
 
 ImageFile *ImageService::create_image_file(const char *config_path, const std::string &dev_id) {
@@ -617,7 +629,9 @@ ImageFile *ImageService::create_image_file(const char *config_path, const std::s
         LOG_ERROR_RETURN(EINVAL, nullptr, "invalid image config: `", config_path);
     }
 
-    if (enable_acceleration()) {
+    bool accel = false;
+    IFileSystem *remote_fs = select_remote_fs(&accel);
+    if (accel) {
         LOG_INFO("use p2p proxy for acceleration, proxy: `",
             global_conf.p2pConfig().address());
     } else {
@@ -626,8 +640,8 @@ ImageFile *ImageService::create_image_file(const char *config_path, const std::s
 
     auto resFile = cfg.resultFile();
     errno = 0;
-    ImageFile *ret = new ImageFile(cfg, *this, dev_id, config_path);
-    if (ret->m_status <= 0) {
+    ImageFile *ret = new ImageFile(cfg, *this, dev_id, config_path, remote_fs);
+    if (ret->m_status.load(std::memory_order_acquire) <= 0) {
         int saved_errno = errno;
         std::string data = "failed:" + ret->m_exception;
         set_result_file(resFile, data);
