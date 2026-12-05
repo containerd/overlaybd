@@ -294,10 +294,18 @@ int ImageService::read_global_config_and_set() {
     LOG_INFO("set log_level: `", log_level);
 
     if (!log_path.empty()) {
-        LOG_INFO("set log_path: `, log_size: `, log_num: `", log_path, log_size, log_num);
-        int ret = log_output_file(log_path.c_str(), log_size, log_num);
-        if (ret != 0) {
-            LOG_ERROR_RETURN(0, -1, "log_output_file failed, errno:`", errno);
+        if (log_path == "/dev/stdout") {
+            // Avoid rotating /dev/stdout: in privileged containers sharing host
+            // /dev, log_output_file() renames the host symlink to /dev/stdout.1.
+            set_log_output(log_output_stdout);
+        } else if (log_path == "/dev/stderr") {
+            set_log_output(log_output_stderr);
+        } else {
+            LOG_INFO("set log_path: `, log_size: `, log_num: `", log_path, log_size, log_num);
+            int ret = log_output_file(log_path.c_str(), log_size, log_num);
+            if (ret != 0) {
+                LOG_ERROR_RETURN(0, -1, "log_output_file failed, errno:`", errno);
+            }
         }
     }
     // display in log file

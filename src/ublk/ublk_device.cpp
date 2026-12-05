@@ -13,9 +13,12 @@
    See the License for the specific language governing permissions and
    limitations under the License.
 */
+#include <dirent.h>
+
 #include "ublk_device.h"
 #include "config_patch.h"
 #include "io_dispatch.h"
+#include "state_store.h"
 
 #include "../image_file.h"
 #include "../image_service.h"
@@ -34,15 +37,20 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include <linux/capability.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/eventfd.h>
 #include <fcntl.h>
 #include <climits>
@@ -62,16 +70,30 @@ int ublk_check_control_dev() {
 
 // ImageFile adapter over the UblkIOTarget seam. Reads carry the same
 // retry-forever semantics as the TCMU frontend's sure() helper; writes
-// are single-shot (EROFS etc. must surface immediately).
+// are single-shot (EROFS etc. must surface immediately). When detaching for
+// UBLK_F_USER_RECOVERY, a failing read retry exits immediately with ECANCELED
+// so the caller can skip ublksrv_complete_io and let the kernel reissue it.
 class ImageFileTarget : public UblkIOTarget {
 public:
     explicit ImageFileTarget(ImageFile *file) : m_file(file) {
     }
 
+    void set_abort_read_retry(const std::atomic<bool> *flag) {
+        m_abort_read_retry = flag;
+    }
+
     ssize_t preadv(const struct iovec *iov, int iovcnt, off_t offset) override {
         auto time_st = photon::now;
         uint64_t try_cnt = 0, sleep_period = 20UL * 1000;
+        auto aborting = [&]() {
+            return m_abort_read_retry != nullptr &&
+                   m_abort_read_retry->load(std::memory_order_acquire);
+        };
     again:
+        if (aborting()) {
+            errno = ECANCELED;
+            return -1;
+        }
         int64_t elapsed = static_cast<int64_t>(photon::now - time_st);
         if (elapsed > 7LL * 24 * 60 * 60 * 1000 * 1000 /*7days*/) {
             LOG_ERROR_RETURN(EIO, -1, "sure request timeout, offset: `", offset);
@@ -80,12 +102,26 @@ public:
         if (ret >= 0) {
             return ret;
         }
+        if (aborting()) {
+            errno = ECANCELED;
+            return -1;
+        }
         if (try_cnt % 10 == 0) {
             LOG_ERROR("io request failed, offset: `, ret: `, retry times: `, errno:`", offset,
                       ret, try_cnt, errno);
         }
         try_cnt++;
-        photon::thread_usleep(sleep_period);
+        // Wake promptly on detach instead of sleeping through up to 30s backoff.
+        uint64_t remaining = sleep_period;
+        while (remaining > 0) {
+            if (aborting()) {
+                errno = ECANCELED;
+                return -1;
+            }
+            uint64_t step = std::min<uint64_t>(remaining, 100UL * 1000);
+            photon::thread_usleep(step);
+            remaining -= step;
+        }
         sleep_period = std::min(sleep_period * 2, 30UL * 1000 * 1000);
         goto again;
     }
@@ -104,6 +140,7 @@ public:
 
 private:
     ImageFile *m_file;
+    const std::atomic<bool> *m_abort_read_retry = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -149,6 +186,7 @@ struct QueueCtx {
     const struct ublksrv_queue *q = nullptr;
     photon::ThreadPoolBase *pool = nullptr;
     UblkIOTarget *target = nullptr;
+    const std::atomic<bool> *detach_requested = nullptr;
     uint32_t inflight = 0;
 };
 
@@ -161,16 +199,25 @@ static void *io_worker(void *arg) {
     IOJob *job = (IOJob *)arg;
     auto *ctx = (QueueCtx *)job->q->private_data;
     const struct ublksrv_io_desc *iod = job->data->iod;
+    uint8_t op = ublksrv_get_op(iod);
 
-    int res = ublk_dispatch_io(ctx->target, ublksrv_get_op(iod), iod->start_sector << 9,
+    int res = ublk_dispatch_io(ctx->target, op, iod->start_sector << 9,
                                iod->nr_sectors << 9,
                                ublksrv_queue_get_io_buf(job->q, job->data->tag));
 
-    ublksrv_complete_io(job->q, job->data->tag, res);
-    // Pitfall: complete_io only queues the COMMIT SQE; nobody else
-    // submits it in this integration mode, so submit right here (same thread
-    // as the queue loop, no eventfd needed).
-    io_uring_submit(job->q->ring_ptr);
+    // If a failing read aborted early for graceful detach, leave the tag
+    // uncommitted so UBLK_F_USER_RECOVERY_REISSUE reissues it to the new daemon
+    // instead of surfacing a spurious EIO to the guest.
+    bool skip_complete =
+        (op == UBLK_IO_OP_READ && res < 0 && ctx->detach_requested != nullptr &&
+         ctx->detach_requested->load(std::memory_order_acquire));
+    if (!skip_complete) {
+        ublksrv_complete_io(job->q, job->data->tag, res);
+        // Pitfall: complete_io only queues the COMMIT SQE; nobody else
+        // submits it in this integration mode, so submit right here (same thread
+        // as the queue loop, no eventfd needed).
+        io_uring_submit(job->q->ring_ptr);
+    }
 
     ctx->inflight--;
     delete job;
@@ -242,6 +289,36 @@ struct UblkDevice::SwapRequest {
     bool applied = false;
 };
 
+// Forward declarations for kernel feature probes used inside queue_loop.
+static bool kernel_supports_no_auto_part_scan();
+
+// Drop only CAP_SYS_ADMIN on the calling queue thread so Linux < 6.13 skips
+// the in-kernel partition scan during START_DEV (ublk_drv.c sets
+// GD_SUPPRESS_PART_SCAN whenever any queue thread lacks CAP_SYS_ADMIN).
+// Capabilities are per-thread on Linux, so control/worker threads keep full
+// privileges for /dev/ublk-control, and this thread retains CAP_SYS_RESOURCE /
+// CAP_SYS_NICE / CAP_DAC_OVERRIDE.
+static void drop_cap_sys_admin_on_thread() {
+    struct __user_cap_header_struct hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.version = _LINUX_CAPABILITY_VERSION_3;
+    hdr.pid = 0;
+    struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3];
+    memset(data, 0, sizeof(data));
+    if (syscall(SYS_capget, &hdr, data) != 0) {
+        LOG_WARN("capget on ublk queue thread failed: `", strerror(errno));
+        return;
+    }
+    const unsigned idx = CAP_SYS_ADMIN / 32;
+    const uint32_t bit = 1U << (CAP_SYS_ADMIN % 32);
+    data[idx].effective &= ~bit;
+    data[idx].permitted &= ~bit;
+    if (syscall(SYS_capset, &hdr, data) != 0) {
+        LOG_WARN("capset(drop CAP_SYS_ADMIN) on ublk queue thread failed: `",
+                 strerror(errno));
+    }
+}
+
 void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *started,
                             int *init_ret) {
     auto ioengine = imgservice_->global_conf.ioEngine();
@@ -259,9 +336,11 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
     LOG_INFO("ublk queue thread pool size: `", pool_size);
     auto *pool = photon::new_thread_pool(pool_size);
     DEFER(photon::delete_thread_pool(pool));
+    target_->set_abort_read_retry(&detach_requested_);
     QueueCtx ctx;
     ctx.pool = pool;
     ctx.target = target_;
+    ctx.detach_requested = &detach_requested_;
 
     const struct ublksrv_queue *q =
         ublksrv_queue_init_flags(dev, 0, &ctx, ring_flags_);
@@ -276,6 +355,12 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
     }
     ctx.q = q;
 
+    // Drop CAP_SYS_ADMIN right before submitting the initial FETCH_REQs so
+    // ublk_mark_io_ready() records an unprivileged queue daemon and suppresses
+    // the kernel partition scan on START_DEV (kernels < 6.13).
+    if (suppress_part_scan_ && !kernel_supports_no_auto_part_scan())
+        drop_cap_sys_admin_on_thread();
+
     // flush the initial FETCH SQEs prepared by ublksrv_queue_init, otherwise
     // the kernel never sees them and the loop below waits forever
     io_uring_submit(q->ring_ptr);
@@ -284,7 +369,7 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
     started->signal(1);
 
     // waker coroutine: turns a cross-thread eventfd write into an in-vcpu
-    // interrupt of this loop, so a posted swap is picked up immediately
+    // interrupt of this loop, so a posted swap or detach is picked up immediately
     // instead of after the next ring-fd timeout (see swap_efd_ in the header)
     photon::thread *loop_th = photon::CURRENT;
     bool waker_stop = false;
@@ -302,14 +387,23 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
         waker_done.signal(1);
     });
 
+    bool exit_for_detach = false;
     while (true) {
+        if (detach_requested_.load(std::memory_order_acquire)) {
+            exit_for_detach = true;
+            break;
+        }
         int ret = photon::wait_for_fd_readable(q->ring_ptr->ring_fd, 1000UL * 1000);
+        if (detach_requested_.load(std::memory_order_acquire)) {
+            exit_for_detach = true;
+            break;
+        }
         if (ret == 0) {
             // CQEs pending: reap without waiting; this drives handle_io_async
             // and the internal queue state machine (STOPPING etc.)
             ublksrv_queue_reap_events(q);
         } else if (errno != ETIMEDOUT && errno != EINTR) {
-            // EINTR is the waker telling us a swap is pending
+            // EINTR is the waker telling us a swap or detach is pending
             LOG_ERROR("wait on ring fd failed: `", strerror(errno));
             break;
         }
@@ -322,6 +416,8 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
         if (swap != nullptr && ctx.inflight == 0) {
             swap->old_target = ctx.target;
             ctx.target = swap->new_target;
+            static_cast<ImageFileTarget *>(ctx.target)
+                ->set_abort_read_retry(&detach_requested_);
             swap->applied = true;
             swap_pending_.store(nullptr, std::memory_order_release);
             swap->done.signal(1);
@@ -332,16 +428,36 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
             break;
     }
 
-    // Drain phase: official daemons only deinit after ublksrv_process_io()
-    // returns -ENODEV, i.e. every io command (FETCH) has been completed or
-    // canceled by the kernel (cmd_inflight == 0, tracked inside libublksrv).
-    // Closing the ring with uring_cmds still inflight leaks ublk device
-    // references on kernels lacking uring_cmd cancel-on-exit (observed on the
-    // 5.10 backport), which makes the later UBLK_CMD_DEL_DEV wait forever in
-    // ublk_ctrl_del_dev. Blocking here is fine: all target IO has finished,
-    // only cancellation CQEs remain.
-    while (ublksrv_process_io(q) >= 0)
-        ;
+    if (exit_for_detach) {
+        // Wait for already-dispatched io_workers to finish before syncing upper.
+        // No new CQEs are reaped; un-reaped/queued IOs will be reissued by the
+        // kernel after recovery via UBLK_F_USER_RECOVERY_REISSUE.
+        while (ctx.inflight > 0)
+            photon::thread_usleep(1000);
+        io_uring_submit(q->ring_ptr);
+        if (ctx.target != nullptr && writable()) {
+            if (ctx.target->fdatasync() != 0)
+                LOG_WARN("ublk dev ` fdatasync during detach failed: `", dev_id_,
+                         strerror(errno));
+        }
+    } else {
+        if (quiesce_detaching_.load(std::memory_order_acquire) &&
+            ctx.target != nullptr && writable()) {
+            if (ctx.target->fdatasync() != 0)
+                LOG_WARN("ublk dev ` fdatasync during quiesce detach failed: `",
+                         dev_id_, strerror(errno));
+        }
+        // Drain phase: official daemons only deinit after ublksrv_process_io()
+        // returns -ENODEV, i.e. every io command (FETCH) has been completed or
+        // canceled by the kernel (cmd_inflight == 0, tracked inside libublksrv).
+        // Closing the ring with uring_cmds still inflight leaks ublk device
+        // references on kernels lacking uring_cmd cancel-on-exit (observed on the
+        // 5.10 backport), which makes the later UBLK_CMD_DEL_DEV wait forever in
+        // ublk_ctrl_del_dev. Blocking here is fine: all target IO has finished,
+        // only cancellation CQEs remain.
+        while (ublksrv_process_io(q) >= 0)
+            ;
+    }
 
     // stop the waker before this thread's photon env goes away
     waker_stop = true;
@@ -350,8 +466,16 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
     (void)nw;
     waker_done.wait(1, 2UL * 1000 * 1000);
 
-    LOG_INFO("ublk queue exited");
-    ublksrv_queue_deinit(q);
+    if (exit_for_detach) {
+        // On kernels without UBLK_F_QUIESCE, defer ublksrv_queue_deinit() until
+        // after queue_thread_.join() so io_buf / io_cmd_buf stay mapped until
+        // PF_EXITING stops the kernel from copying into user buffers.
+        detached_q_ = q;
+        LOG_INFO("ublk dev ` queue detached", dev_id_);
+    } else {
+        LOG_INFO("ublk queue exited");
+        ublksrv_queue_deinit(q);
+    }
     queue_exited_.store(true);
 }
 
@@ -846,6 +970,7 @@ int ublk_kernel_get_dev_info(int dev_id, UblkKernelDevInfo &info) {
     info.owner_pid = raw.ublksrv_pid;
     info.state = raw.state;
     info.flags = raw.flags;
+    info.ublksrv_flags = raw.ublksrv_flags;
     return 0;
 }
 
@@ -859,19 +984,117 @@ int ublk_kernel_del_dev(int dev_id) {
                             nullptr, 0);
 }
 
+static uint64_t probe_kernel_features() {
+    static const uint64_t features = []() -> uint64_t {
+        uint64_t f = 0;
+        int r = ublk_raw_ctrl_cmd_buf(UBLK_U_CMD_GET_FEATURES, -1, &f, sizeof(f));
+        if (r < 0) {
+            LOG_WARN("UBLK_U_CMD_GET_FEATURES unavailable (`); assuming 0", r);
+            return 0;
+        }
+        return f;
+    }();
+    return features;
+}
+
+bool ublk_kernel_supports_user_recovery() {
+    constexpr uint64_t kNeed = UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE;
+    return (probe_kernel_features() & kNeed) == kNeed;
+}
+
+bool ublk_kernel_supports_quiesce() {
+    return (probe_kernel_features() & UBLK_F_QUIESCE) != 0;
+}
+
+static bool kernel_supports_no_auto_part_scan() {
+    return (probe_kernel_features() & UBLK_F_NO_AUTO_PART_SCAN) != 0;
+}
+
+std::vector<int> ublk_kernel_scan_dev_ids() {
+    std::vector<int> ids;
+    ::DIR *dd = opendir("/dev");
+    if (dd == nullptr)
+        return ids;
+    struct dirent *ent;
+    while ((ent = readdir(dd)) != nullptr) {
+        int dev_id = -1;
+        char trail = 0;
+        if (sscanf(ent->d_name, "ublkc%d%c", &dev_id, &trail) == 1 && dev_id >= 0)
+            ids.push_back(dev_id);
+    }
+    closedir(dd);
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+static void unlink_device_pidfile(int dev_id) {
+    char path[128];
+    snprintf(path, sizeof(path), "%s/%d.pid", OVERLAYBD_UBLK_RUN_DIR, dev_id);
+    unlink(path);
+}
+
+void ublk_kernel_async_delete_dev(int dev_id) {
+    int r = ublk_raw_ctrl_cmd(UBLK_U_CMD_DEL_DEV_ASYNC, dev_id, 0);
+    if (r == 0 || r == -ENODEV || r == -ENOENT) {
+        unlink_device_pidfile(dev_id);
+        LOG_INFO("ublk dev ` async delete queued (`)", dev_id, r);
+        return;
+    }
+    // Linux 6.6 lacks DEL_DEV_ASYNC: send STOP_DEV first so blocked VM I/O
+    // immediately fails with EIO instead of hanging, then run blocking DEL_DEV
+    // on a detached thread so daemon shutdown never stalls.
+    LOG_INFO("ublk dev ` falling back to background STOP+DEL (DEL_DEV_ASYNC=`)",
+             dev_id, r);
+    std::thread([dev_id] {
+        int sr = ublk_kernel_stop_dev(dev_id);
+        if (sr < 0 && sr != -ENODEV && sr != -ENOENT)
+            LOG_WARN("background STOP_DEV(`) returned `", dev_id, sr);
+        int dr = ublk_kernel_del_dev(dev_id);
+        if (dr < 0 && dr != -ENODEV && dr != -ENOENT)
+            LOG_WARN("background DEL_DEV(`) returned `", dev_id, dr);
+        unlink_device_pidfile(dev_id);
+        LOG_INFO("ublk dev ` background delete finished (stop=`, del=`)",
+                 dev_id, sr, dr);
+    }).detach();
+}
+
+void ublk_kernel_delete_dev_bounded(int dev_id) {
+    int r = ublk_raw_ctrl_cmd(UBLK_U_CMD_DEL_DEV_ASYNC, dev_id, 0);
+    if (r == 0 || r == -ENODEV || r == -ENOENT) {
+        unlink_device_pidfile(dev_id);
+        LOG_INFO("ublk dev ` async delete queued (`)", dev_id, r);
+        return;
+    }
+    int sr = ublk_kernel_stop_dev(dev_id);
+    if (sr < 0 && sr != -ENODEV && sr != -ENOENT)
+        LOG_WARN("shutdown STOP_DEV(`) returned `", dev_id, sr);
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread del_thread([dev_id, done] {
+        int dr = ublk_kernel_del_dev(dev_id);
+        if (dr < 0 && dr != -ENODEV && dr != -ENOENT)
+            LOG_WARN("shutdown DEL_DEV(`) returned `", dev_id, dr);
+        unlink_device_pidfile(dev_id);
+        done->store(true, std::memory_order_release);
+    });
+    for (int i = 0; i < 20 && !done->load(std::memory_order_acquire); i++)
+        photon::thread_usleep(100 * 1000);
+    if (done->load(std::memory_order_acquire))
+        del_thread.join();
+    else
+        del_thread.detach();
+}
+
 // UBLK_F_UPDATE_SIZE support, probed once per process (GET_FEATURES itself
 // is 6.5+; on kernels without it the probe fails -> no support)
 static bool kernel_supports_update_size() {
-    static int cached = -1;
-    if (cached < 0) {
-        uint64_t features = 0;
-        int r = ublk_raw_ctrl_cmd_buf(UBLK_U_CMD_GET_FEATURES, -1, &features,
-                                      sizeof(features));
-        cached = (r >= 0 && (features & UBLK_F_UPDATE_SIZE)) ? 1 : 0;
-        if (!cached)
-            LOG_WARN("UBLK_F_UPDATE_SIZE unavailable (probe `), online resize disabled", r);
-    }
-    return cached == 1;
+    static const bool supported = []() -> bool {
+        bool ok = (probe_kernel_features() & UBLK_F_UPDATE_SIZE) != 0;
+        if (!ok)
+            LOG_WARN("UBLK_F_UPDATE_SIZE unavailable, online resize disabled");
+        return ok;
+    }();
+    return supported;
 }
 
 int UblkDevice::resize(uint64_t new_size_bytes, bool resize_fs, std::string &err) {
@@ -1016,6 +1239,21 @@ int UblkDevice::start(const UblkDeviceOpts &opts) {
     // request online-resize capability when the kernel has it (the
     // UPDATE_SIZE command only works on devices created with the flag)
     data.flags = kernel_supports_update_size() ? UBLK_F_UPDATE_SIZE : 0;
+    recovery_enabled_ = opts.enable_recovery;
+    quiesce_enabled_ = false;
+    suppress_part_scan_ = opts.enable_recovery;
+    if (opts.enable_recovery) {
+        data.flags |= UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE;
+        if (ublk_kernel_supports_quiesce()) {
+            data.flags |= UBLK_F_QUIESCE;
+            quiesce_enabled_ = true;
+        }
+        if (kernel_supports_no_auto_part_scan())
+            data.flags |= UBLK_F_NO_AUTO_PART_SCAN;
+        // Upper 48 bits carry the daemon ownership tag; lower 16 bits remain 0
+        // for libublksrv internal flags.
+        data.ublksrv_flags = opts.ublksrv_flags & UBLKD_FLAG_OWNER_MASK;
+    }
 
     ctrl_dev_ = ublksrv_ctrl_init(&data);
     if (ctrl_dev_ == nullptr) {
@@ -1034,7 +1272,10 @@ int UblkDevice::start(const UblkDeviceOpts &opts) {
         cleanup_failed_start(false);
         return -1;
     }
-    dev_id_ = ublksrv_ctrl_get_dev_info(ctrl_dev_)->dev_id;
+    const struct ublksrv_ctrl_dev_info *added_info = ublksrv_ctrl_get_dev_info(ctrl_dev_);
+    dev_id_ = added_info->dev_id;
+    queue_depth_ = added_info->queue_depth;
+    quiesce_enabled_ = (added_info->flags & UBLK_F_QUIESCE) != 0;
 
     ret = ublksrv_ctrl_get_affinity(ctrl_dev_);
     if (ret < 0)
@@ -1089,6 +1330,417 @@ int UblkDevice::start(const UblkDeviceOpts &opts) {
     LOG_INFO("overlaybd-ublk device /dev/ublkb` ready, image: `", dev_id_,
              opts.image_config_path.c_str());
     return 0;
+}
+
+static bool pid_is_live_ublkd(pid_t pid) {
+    if (pid <= 0 || pid == getpid())
+        return false;
+    if (kill(pid, 0) != 0 && errno == ESRCH)
+        return false;
+    char path[64], comm[64] = {};
+    snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
+    FILE *fp = fopen(path, "r");
+    if (fp == nullptr)
+        return false;
+    if (fgets(comm, sizeof(comm), fp) == nullptr)
+        comm[0] = 0;
+    fclose(fp);
+    comm[strcspn(comm, "\n")] = 0;
+    return strcmp(comm, "overlaybd-ublkd") == 0;
+}
+
+UblkRecoverResult UblkDevice::recover(const UblkRecoverOpts &opts, std::string &err) {
+    if (imgservice_ == nullptr) {
+        err = "no ImageService bound";
+        return UblkRecoverResult::Failed;
+    }
+    if (opts.dev_id < 0 || opts.image_config_path.empty()) {
+        err = "invalid recovery options";
+        return UblkRecoverResult::Failed;
+    }
+    const int timeout_sec = opts.timeout_sec > 0 ? opts.timeout_sec : 60;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(timeout_sec);
+
+    struct ublksrv_dev_data data;
+    memset(&data, 0, sizeof(data));
+    data.dev_id = opts.dev_id;
+    data.tgt_type = "overlaybd";
+    data.tgt_ops = &obd_tgt_type;
+    data.run_dir = OVERLAYBD_UBLK_RUN_DIR;
+
+    ctrl_dev_ = ublksrv_ctrl_recover_init(&data);
+    if (ctrl_dev_ == nullptr) {
+        err = "ublksrv_ctrl_recover_init failed";
+        return UblkRecoverResult::Failed;
+    }
+    ublksrv_ctrl_set_priv_data(ctrl_dev_, this);
+
+    auto cleanup_pre_start = [&] {
+        if (ctrl_dev_ != nullptr) {
+            ublksrv_ctrl_deinit(ctrl_dev_);
+            ctrl_dev_ = nullptr;
+        }
+        delete target_;
+        target_ = nullptr;
+        delete file_;
+        file_ = nullptr;
+        if (cache_lock_fd_ >= 0) {
+            close(cache_lock_fd_);
+            cache_lock_fd_ = -1;
+        }
+        dev_id_ = -1;
+    };
+
+    // Fetch kernel dev_info first: this also populates UBLK_F_CMD_IOCTL_ENCODE
+    // on ctrl_dev_->dev_info so libublksrv translates subsequent control ops.
+    int ret = ublksrv_ctrl_get_info(ctrl_dev_);
+    if (ret == -ENODEV || ret == -ENOENT) {
+        err = "no ublk device " + std::to_string(opts.dev_id) + " in the kernel";
+        cleanup_pre_start();
+        return UblkRecoverResult::NotFound;
+    }
+    if (ret < 0) {
+        err = "GET_DEV_INFO(" + std::to_string(opts.dev_id) + ") failed: " +
+              std::string(strerror(-ret));
+        cleanup_pre_start();
+        return UblkRecoverResult::Failed;
+    }
+
+    const struct ublksrv_ctrl_dev_info *info = ublksrv_ctrl_get_dev_info(ctrl_dev_);
+    if (!(info->flags & UBLK_F_USER_RECOVERY)) {
+        err = "device " + std::to_string(opts.dev_id) +
+              " was not created with UBLK_F_USER_RECOVERY";
+        cleanup_pre_start();
+        return UblkRecoverResult::Conflict;
+    }
+    if (!ublkd_flags_match_owner(info->ublksrv_flags, opts.expected_owner_flags)) {
+        err = "device " + std::to_string(opts.dev_id) +
+              " does not belong to this overlaybd-ublkd instance";
+        cleanup_pre_start();
+        return UblkRecoverResult::Conflict;
+    }
+    if (info->nr_hw_queues != 1) {
+        err = "device " + std::to_string(opts.dev_id) +
+              " has unsupported nr_hw_queues=" + std::to_string(info->nr_hw_queues);
+        cleanup_pre_start();
+        return UblkRecoverResult::Conflict;
+    }
+
+    // Wait for LIVE -> QUIESCED transition (up to 5s on Linux 6.6 idle devices
+    // via UBLK_DAEMON_MONITOR_PERIOD, or ~30s on 6.8-6.14 if all tags were
+    // in flight when the old daemon died).
+    uint64_t sleep_us = 50 * 1000;
+    while (info->state == UBLK_S_DEV_LIVE) {
+        if (pid_is_live_ublkd(info->ublksrv_pid)) {
+            err = "device " + std::to_string(opts.dev_id) +
+                  " is still served by live overlaybd-ublkd pid " +
+                  std::to_string(info->ublksrv_pid);
+            cleanup_pre_start();
+            return UblkRecoverResult::Conflict;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            err = "timed out waiting for device " + std::to_string(opts.dev_id) +
+                  " to enter QUIESCED state";
+            cleanup_pre_start();
+            return UblkRecoverResult::Failed;
+        }
+        photon::thread_usleep(sleep_us);
+        sleep_us = std::min<uint64_t>(sleep_us * 2, 500 * 1000);
+        ret = ublksrv_ctrl_get_info(ctrl_dev_);
+        if (ret == -ENODEV || ret == -ENOENT) {
+            err = "device " + std::to_string(opts.dev_id) +
+                  " disappeared while waiting for QUIESCED";
+            cleanup_pre_start();
+            return UblkRecoverResult::NotFound;
+        }
+        if (ret < 0) {
+            err = "GET_DEV_INFO(" + std::to_string(opts.dev_id) + ") failed: " +
+                  std::string(strerror(-ret));
+            cleanup_pre_start();
+            return UblkRecoverResult::Failed;
+        }
+        info = ublksrv_ctrl_get_dev_info(ctrl_dev_);
+    }
+
+    if (info->state == UBLK_S_DEV_DEAD) {
+        err = "device " + std::to_string(opts.dev_id) + " is DEAD";
+        cleanup_pre_start();
+        return UblkRecoverResult::Unrecoverable;
+    }
+    if (info->state != UBLK_S_DEV_QUIESCED && info->state != UBLK_S_DEV_FAIL_IO) {
+        err = "device " + std::to_string(opts.dev_id) +
+              " in unexpected state " + std::to_string(info->state);
+        cleanup_pre_start();
+        return UblkRecoverResult::Failed;
+    }
+
+    struct ublk_params kparams;
+    memset(&kparams, 0, sizeof(kparams));
+    ret = ublksrv_ctrl_get_params(ctrl_dev_, &kparams);
+    if (ret < 0 || !(kparams.types & UBLK_PARAM_TYPE_BASIC)) {
+        err = "GET_PARAMS(" + std::to_string(opts.dev_id) + ") failed: " +
+              (ret < 0 ? std::string(strerror(-ret)) : std::string("missing basic params"));
+        cleanup_pre_start();
+        return UblkRecoverResult::Failed;
+    }
+
+    // Complete ALL fallible user-space setup (local backing & config identity
+    // verification, RW lock, image open, strict geometry and RO/RW checks)
+    // BEFORE calling START_USER_RECOVERY.
+    std::string actual_sha, backing_err;
+    auto backing_status =
+        ublkd_check_local_backing(opts.image_config_path, actual_sha, backing_err);
+    if (backing_status == UblkdLocalBackingStatus::Missing) {
+        err = backing_err;
+        cleanup_pre_start();
+        return UblkRecoverResult::Unrecoverable;
+    }
+    if (backing_status == UblkdLocalBackingStatus::Transient) {
+        err = backing_err;
+        cleanup_pre_start();
+        return UblkRecoverResult::Failed;
+    }
+    if (!opts.expected_config_sha256.empty()) {
+        bool matches = (actual_sha == opts.expected_config_sha256) ||
+                       (!opts.expected_pending_config_sha256.empty() &&
+                        actual_sha == opts.expected_pending_config_sha256);
+        if (!matches) {
+            err = "image config digest mismatch for /dev/ublkb" +
+                  std::to_string(opts.dev_id) + ": expected " +
+                  opts.expected_config_sha256 + ", got " + actual_sha;
+            cleanup_pre_start();
+            return UblkRecoverResult::Mismatch;
+        }
+    }
+    if (opts.recovered_config_sha256 != nullptr)
+        *opts.recovered_config_sha256 = actual_sha;
+    UblkDeviceOpts rw_opts;
+    rw_opts.image_config_path = opts.image_config_path;
+    rw_opts.cache_dir = opts.cache_dir;
+    if (!owns_service_ && acquire_rw_image_lock(rw_opts) != 0) {
+        err = "failed to acquire RW image lock for " + opts.image_config_path;
+        cleanup_pre_start();
+        return UblkRecoverResult::Failed;
+    }
+
+    static std::atomic<int> recover_seq{0};
+    std::string dev_tag = "ublk-" + std::to_string(getpid()) + "-r" +
+                          std::to_string(recover_seq.fetch_add(1));
+    file_ = imgservice_->create_image_file(opts.image_config_path.c_str(), dev_tag);
+    if (file_ == nullptr) {
+        err = "failed to open image " + opts.image_config_path +
+              " during recovery (see daemon log)";
+        cleanup_pre_start();
+        return UblkRecoverResult::Failed;
+    }
+
+    const bool kernel_ro = (kparams.basic.attrs & UBLK_ATTR_READ_ONLY) != 0;
+    const uint32_t kernel_bs = 1U << kparams.basic.logical_bs_shift;
+    const uint64_t kernel_sectors = kparams.basic.dev_sectors;
+    const uint64_t img_sectors = image_size() >> 9;
+    if (opts.require_readonly && (!file_->read_only || !kernel_ro)) {
+        err = "cannot recover writable device /dev/ublkb" +
+              std::to_string(opts.dev_id) + " in shared mode";
+        cleanup_pre_start();
+        return UblkRecoverResult::Mismatch;
+    }
+    if (file_->read_only != kernel_ro || file_->block_size != kernel_bs) {
+        err = "image geometry/mode mismatch for /dev/ublkb" +
+              std::to_string(opts.dev_id) + ": image(ro=" +
+              std::to_string(file_->read_only ? 1 : 0) + ",bs=" +
+              std::to_string(file_->block_size) + ") != kernel(ro=" +
+              std::to_string(kernel_ro ? 1 : 0) + ",bs=" +
+              std::to_string(kernel_bs) + ")";
+        cleanup_pre_start();
+        return UblkRecoverResult::Mismatch;
+    }
+    if (img_sectors != kernel_sectors) {
+        const bool img_ro = file_->read_only;
+        err = "image capacity mismatch for /dev/ublkb" +
+              std::to_string(opts.dev_id) + ": image(sectors=" +
+              std::to_string(img_sectors) + ") != kernel(sectors=" +
+              std::to_string(kernel_sectors) + ")";
+        cleanup_pre_start();
+        // resize() grows the backing image before UBLK_U_CMD_UPDATE_SIZE.
+        // If a verified writable image is strictly larger than the kernel
+        // device, treat it as a retryable failure instead of deleting it.
+        if (!img_ro && !opts.expected_config_sha256.empty() &&
+            img_sectors > kernel_sectors) {
+            return UblkRecoverResult::Failed;
+        }
+        return UblkRecoverResult::Mismatch;
+    }
+
+    target_ = new ImageFileTarget(file_);
+    ring_flags_ = probe_queue_ring_flags();
+    if (swap_efd_ < 0) {
+        swap_efd_ = eventfd(0, EFD_CLOEXEC);
+        if (swap_efd_ < 0)
+            LOG_WARN("eventfd for hot-swap/detach wakeup unavailable: `", strerror(errno));
+    }
+    recovery_enabled_ = true;
+    quiesce_enabled_ = (info->flags & UBLK_F_QUIESCE) != 0;
+    suppress_part_scan_ = true;
+    queue_depth_ = info->queue_depth;
+    dev_id_ = opts.dev_id;
+
+    // Point of no return: retry START_USER_RECOVERY only on -EBUSY (old cdev
+    // file ref still draining). Once START_USER_RECOVERY succeeds (0), Linux
+    // 6.6 has cleared ubq->ubq_daemon to NULL and a second call would panic.
+    sleep_us = 50 * 1000;
+    while (true) {
+        ret = ublksrv_ctrl_start_recovery(ctrl_dev_);
+        if (ret == 0)
+            break;
+        if (ret != -EBUSY || std::chrono::steady_clock::now() >= deadline) {
+            err = "START_USER_RECOVERY(" + std::to_string(opts.dev_id) +
+                  ") failed: " + std::string(strerror(-ret));
+            cleanup_pre_start();
+            return UblkRecoverResult::Failed;
+        }
+        photon::thread_usleep(sleep_us);
+        sleep_us = std::min<uint64_t>(sleep_us * 2, 500 * 1000);
+    }
+
+    auto cleanup_post_start = [&] {
+        if (queue_thread_.joinable()) {
+            detach_requested_.store(true, std::memory_order_release);
+            if (swap_efd_ >= 0) {
+                uint64_t one = 1;
+                ssize_t n = write(swap_efd_, &one, sizeof(one));
+                (void)n;
+            }
+            while (!queue_exited_.load())
+                photon::thread_usleep(10 * 1000);
+            queue_thread_.join();
+        }
+        if (detached_q_ != nullptr) {
+            ublksrv_queue_deinit(detached_q_);
+            detached_q_ = nullptr;
+        }
+        if (dev_ != nullptr) {
+            ublksrv_dev_deinit(dev_);
+            dev_ = nullptr;
+        }
+        if (ctrl_dev_ != nullptr) {
+            ublksrv_ctrl_deinit(ctrl_dev_);
+            ctrl_dev_ = nullptr;
+        }
+        delete target_;
+        target_ = nullptr;
+        delete file_;
+        file_ = nullptr;
+        if (cache_lock_fd_ >= 0) {
+            close(cache_lock_fd_);
+            cache_lock_fd_ = -1;
+        }
+        dev_id_ = -1;
+        torn_down_ = true;
+    };
+
+    dev_ = ublksrv_dev_init(ctrl_dev_);
+    if (dev_ == nullptr) {
+        err = "ublksrv_dev_init failed after START_USER_RECOVERY for dev " +
+              std::to_string(opts.dev_id);
+        cleanup_post_start();
+        return UblkRecoverResult::FatalPostStart;
+    }
+
+    photon::semaphore queue_started;
+    int queue_init_ret = -1;
+    queue_exited_.store(false);
+    queue_thread_ = std::thread(&UblkDevice::queue_loop, this, dev_, &queue_started,
+                                &queue_init_ret);
+    queue_started.wait(1);
+    if (queue_init_ret != 0) {
+        err = "queue ring init failed after START_USER_RECOVERY for dev " +
+              std::to_string(opts.dev_id);
+        cleanup_post_start();
+        return UblkRecoverResult::FatalPostStart;
+    }
+
+    ret = ublksrv_ctrl_end_recovery(ctrl_dev_, getpid());
+    if (ret < 0) {
+        err = "END_USER_RECOVERY(" + std::to_string(opts.dev_id) + ") failed: " +
+              std::string(strerror(-ret));
+        cleanup_post_start();
+        return UblkRecoverResult::FatalPostStart;
+    }
+
+    LOG_INFO("overlaybd-ublk recovered /dev/ublkb`, image: `", dev_id_,
+             opts.image_config_path.c_str());
+    return UblkRecoverResult::OK;
+}
+
+void UblkDevice::detach_begin() {
+    if (torn_down_)
+        return;
+    if (!recovery_enabled_) {
+        stop();
+        return;
+    }
+    if (quiesce_enabled_ && dev_id_ >= 0) {
+        quiesce_detaching_.store(true, std::memory_order_release);
+        int r = ublk_raw_ctrl_cmd(UBLK_U_CMD_QUIESCE_DEV, dev_id_, 5000 /*ms*/);
+        if (r == 0)
+            return;
+        LOG_WARN("UBLK_U_CMD_QUIESCE_DEV(`) returned `; falling back to thread-exit detach",
+                 dev_id_, r);
+        quiesce_detaching_.store(false, std::memory_order_release);
+    }
+    detach_requested_.store(true, std::memory_order_release);
+    if (swap_efd_ >= 0) {
+        uint64_t one = 1;
+        ssize_t n = write(swap_efd_, &one, sizeof(one));
+        (void)n;
+    }
+}
+
+void UblkDevice::detach_finish() {
+    if (torn_down_)
+        return;
+    if (!recovery_enabled_) {
+        wait();
+        teardown();
+        return;
+    }
+    torn_down_ = true;
+    if (queue_thread_.joinable()) {
+        while (!queue_exited_.load())
+            photon::thread_usleep(10 * 1000);
+        queue_thread_.join();
+    }
+    if (detached_q_ != nullptr) {
+        ublksrv_queue_deinit(detached_q_);
+        detached_q_ = nullptr;
+    }
+    if (dev_ != nullptr) {
+        ublksrv_dev_deinit(dev_);
+        dev_ = nullptr;
+    }
+    if (ctrl_dev_ != nullptr) {
+        // Deliberately skip STOP_DEV and DEL_DEV so the kernel preserves
+        // /dev/ublkbN in UBLK_S_DEV_QUIESCED for the replacement daemon.
+        ublksrv_ctrl_deinit(ctrl_dev_);
+        ctrl_dev_ = nullptr;
+    }
+    delete target_;
+    target_ = nullptr;
+    delete file_;
+    file_ = nullptr;
+    if (cache_lock_fd_ >= 0) {
+        close(cache_lock_fd_);
+        cache_lock_fd_ = -1;
+    }
+    if (owns_service_) {
+        delete imgservice_;
+        imgservice_ = nullptr;
+    }
+    if (!patched_config_path_.empty()) {
+        unlink(patched_config_path_.c_str());
+        patched_config_path_.clear();
+    }
 }
 
 void UblkDevice::wait() {

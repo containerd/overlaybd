@@ -135,13 +135,13 @@ struct ApiServer {
     ApiServer(ImageService *imgservice) : handler(new ApiHandler(imgservice)) {}
 
     ~ApiServer() {
-        delete handler;
-        if(tcpserver) {
+        if (tcpserver) {
             safe_delete(tcpserver);
         }
-        if(httpserver) {
+        if (httpserver) {
             safe_delete(httpserver);
         }
+        delete handler;
     }
 
     int init(const std::string &addr) {
