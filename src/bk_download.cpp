@@ -163,7 +163,7 @@ bool BkDownload::download_blob() {
 
     LOG_INFO("download blob start. (`)", url);
     while (offset < (ssize_t)file_size) {
-        if (running != 1) {
+        if (running.load(std::memory_order_acquire) != 1) {
             LOG_INFO("image file exit when background downloading");
             return false;
         }
@@ -209,17 +209,18 @@ bool BkDownload::download_blob() {
     return true;
 }
 
-void bk_download_proc(std::list<BKDL::BkDownload *> &dl_list, uint64_t delay_sec, int &running) {
+void bk_download_proc(std::list<BKDL::BkDownload *> &dl_list, uint64_t delay_sec,
+                      std::atomic<int> &running) {
     LOG_INFO("BACKGROUND DOWNLOAD THREAD STARTED.");
     uint64_t time_st = photon::now;
     while (photon::now - time_st < delay_sec * 1000000) {
         photon::thread_usleep(200 * 1000);
-        if (running != 1)
+        if (running.load(std::memory_order_acquire) != 1)
             break;
     }
 
     while (!dl_list.empty()) {
-        if (running != 1) {
+        if (running.load(std::memory_order_acquire) != 1) {
             LOG_WARN("image exited, background download exit...");
             break;
         }
@@ -240,7 +241,7 @@ void bk_download_proc(std::list<BKDL::BkDownload *> &dl_list, uint64_t delay_sec
             succ = dl_item->download();
         }
 
-        if (running != 1) {
+        if (running.load(std::memory_order_acquire) != 1) {
             LOG_WARN("image exited, background download exit...");
             delete dl_item;
             break;
