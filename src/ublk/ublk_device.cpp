@@ -258,14 +258,17 @@ static struct ublksrv_tgt_type obd_tgt_type = {
 // add silently wedged the device added before it. Never let the first
 // attempt fail.
 static unsigned probe_queue_ring_flags() {
-    struct io_uring probe;
-    int r = io_uring_queue_init(2, &probe, IORING_SETUP_COOP_TASKRUN);
-    if (r == 0) {
-        io_uring_queue_exit(&probe);
-        return IORING_SETUP_COOP_TASKRUN;
-    }
-    LOG_WARN("IORING_SETUP_COOP_TASKRUN unsupported (`), queues run without it", r);
-    return 0;
+    static const unsigned flags = []() -> unsigned {
+        struct io_uring probe;
+        int r = io_uring_queue_init(2, &probe, IORING_SETUP_COOP_TASKRUN);
+        if (r == 0) {
+            io_uring_queue_exit(&probe);
+            return IORING_SETUP_COOP_TASKRUN;
+        }
+        LOG_WARN("IORING_SETUP_COOP_TASKRUN unsupported (`), queues run without it", r);
+        return 0;
+    }();
+    return flags;
 }
 
 // The queue thread owns its own photon env and acts as the event-loop master:
