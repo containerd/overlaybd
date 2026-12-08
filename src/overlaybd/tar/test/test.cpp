@@ -682,6 +682,32 @@ TEST_F(TarTest, layer_names_rooted) {
     check_layer_names("/");
 }
 
+// get_pathname() must only honor the prefix field for a genuine POSIX ustar
+// header. Old-GNU headers reuse the same bytes for atime/ctime, so an
+// old-GNU header whose atime happens to look like a path prefix must still
+// resolve to the plain name, matching GNU tar and Go's archive/tar.
+TEST(TarHeaderMagicTest, old_gnu_header_ignores_atime_as_prefix) {
+    TarCore core(nullptr, 0);
+    memset(&core.header, 0, sizeof(core.header));
+    strcpy(core.header.name, "run.sh");
+    memcpy(core.header.magic, "ustar ", 6); // old-GNU magic: byte 5 is a space, not NUL
+    memcpy(core.header.version, " \0", 2);  // old-GNU version
+    strcpy(core.header.prefix, "123");      // really the atime field; happens to look like a prefix
+
+    EXPECT_STREQ("run.sh", core.get_pathname());
+}
+
+TEST(TarHeaderMagicTest, posix_header_honors_prefix) {
+    TarCore core(nullptr, 0);
+    memset(&core.header, 0, sizeof(core.header));
+    strcpy(core.header.name, "run.sh");
+    memcpy(core.header.magic, TMAGIC, TMAGLEN);
+    memcpy(core.header.version, TVERSION, TVERSLEN);
+    strcpy(core.header.prefix, "123");
+
+    EXPECT_STREQ("123/run.sh", core.get_pathname());
+}
+
 TEST_F(TarTest, untar_keeps_symlink_targets) {
     // Symlink targets are opaque strings: `readlink` must return them byte
     // for byte, whether the target is in the ustar header, a GNU long link,
