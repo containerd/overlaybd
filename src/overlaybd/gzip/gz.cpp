@@ -44,7 +44,34 @@ public:
         return gzseek(m_gzf, offset, whence);
     }
     ssize_t read(void *buf, size_t count) override {
-        return gzread(m_gzf, buf, count);
+        int ret = gzread(m_gzf, buf, count);
+        if (ret < 0 || (size_t)ret == count) {
+            return ret;
+        }
+        // The file has no more bytes for zlib. gzread does not fail when
+        // the file ends in a gzip member: it returns the bytes that it has.
+        // zlib reports such an end (Z_BUF_ERROR) only from a read that
+        // needs input and gets none. The read above did not need input
+        // when the read before it took the last bytes of the file. Thus
+        // one more read is necessary, and gzclearerr permits it.
+        int error = Z_OK;
+        gzerror(m_gzf, &error);
+        if (error == Z_OK) {
+            gzclearerr(m_gzf);
+            int more = gzread(m_gzf, (char *)buf + ret, count - ret);
+            if (more < 0) {
+                return more;
+            }
+            ret += more;
+            gzerror(m_gzf, &error);
+        }
+        if (error == Z_BUF_ERROR) {
+            // A read of 0 bytes is not correct here: the tar reader takes
+            // it at the start of a header as the end of the archive, and
+            // does not apply the entries after that point.
+            LOG_ERROR_RETURN(EIO, -1, "the file ends in a gzip member");
+        }
+        return ret;
     }
     int fstat(struct stat *buf) override {
         return 0;

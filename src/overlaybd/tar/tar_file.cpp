@@ -213,7 +213,9 @@ private:
         if (gr != NULL)
             strlcpy(th_buf->gname, gr->gr_name, sizeof(th_buf->gname)); // gname
         int_to_oct(0, th_buf->gid, 8);                                  // gid
-        int_to_oct(s.st_mode, th_buf->mode, 8);                         // mode
+        // Not the mode of the file: that one comes from the umask of the
+        // process, and the header is part of the digest of the layer.
+        int_to_oct(S_IFREG | 0644, th_buf->mode, 8);                    // mode
 #ifndef NO_TIMESTAMP
         int_to_oct_nonull(s.st_mtime, th_buf->mtime, 12);               // mtime
 #else

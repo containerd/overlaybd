@@ -46,21 +46,26 @@ public:
         ZSTD_outBuffer output = { buf, count, 0 };
         while (output.pos < output.size) {
             // Output buffer is not filled, read more.
-            if (m_input.pos == m_input.size) {
+            if (m_input.pos == m_input.size && !m_eof) {
                 // Reached the end of the input buffer, read more compressed data.
                 ssize_t read_compressed_bytes = m_file->read(m_buffer.data(), m_buffer.size());
-                if (read_compressed_bytes == 0) {
-                    // EOF reached.
-                    return bytes_read;
-                }
                 if (read_compressed_bytes < 0 || read_compressed_bytes > (ssize_t) m_buffer.size()) {
                     // Error reading file.
                     LOG_ERRNO_RETURN(EIO, -1, "read buffer error");
                 }
+                m_eof = read_compressed_bytes == 0;
                 m_input.size = read_compressed_bytes;
                 m_input.pos = 0;
             }
+            const bool no_input = m_eof && m_input.pos == m_input.size;
+            if (no_input && !m_in_frame) {
+                // The file ended after a complete frame.
+                return bytes_read;
+            }
+            // With no input the decoder is still called: it can hold output
+            // of the last block that it took.
             const size_t prev_pos = output.pos;
+            const size_t prev_input_pos = m_input.pos;
             const size_t ret = ZSTD_decompressStream(m_stream, &output, &m_input);
             if (ZSTD_isError(ret)) {
                 LOG_ERRNO_RETURN(EIO, -1, "failed to decompress zstd frame");
@@ -68,7 +73,17 @@ public:
             bytes_read += output.pos - prev_pos;
             if (ret == 0) {
                 // End of this ZSTD frame, set up for the next one (if there is one).
+                m_in_frame = false;
                 ZSTD_initDStream(m_stream);
+            } else if (m_input.pos != prev_input_pos || output.pos != prev_pos) {
+                m_in_frame = true;
+            } else if (no_input) {
+                // The file has no more bytes, and the decoder has no more
+                // output of a frame that is not complete: the file has lost
+                // data. A read of 0 bytes is not correct here. The tar reader
+                // takes it at the start of a header as the end of the
+                // archive, and does not apply the entries after that point.
+                LOG_ERROR_RETURN(EIO, -1, "the file ends in a zstd frame");
             }
         }
         return bytes_read;
@@ -89,6 +104,8 @@ private:
 
     std::vector<uint8_t> m_buffer;
     ZSTD_inBuffer m_input;
+    bool m_eof = false;      // m_file has no more bytes
+    bool m_in_frame = false; // the decoder took bytes of a frame that is not complete
 };
 
 photon::fs::IFile *open_zstdfile_adaptor(photon::fs::IFile* file, bool ownership) {

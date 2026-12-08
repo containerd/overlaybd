@@ -55,6 +55,21 @@ add_test(
     COMMAND ${EXECUTABLE_OUTPUT_PATH}/trace_test --gtest_filter=BinaryTraceTest.*
 )
 
+add_executable(erase_free_blocks_test erase_free_blocks_test.cpp ../tools/erase_free_blocks.cpp)
+target_include_directories(erase_free_blocks_test PUBLIC
+    ${PHOTON_INCLUDE_DIR}
+    ${E2FS_INCLUDE_DIRS}
+)
+target_link_libraries(erase_free_blocks_test gtest pthread photon_static overlaybd_lib overlaybd_image_lib)
+if (NOT ORIGIN_EXT2FS)
+    add_dependencies(erase_free_blocks_test libext2fs_build)
+endif()
+
+add_test(
+    NAME erase_free_blocks_test
+    COMMAND ${EXECUTABLE_OUTPUT_PATH}/erase_free_blocks_test
+)
+
 if (NOT ORIGIN_EXT2FS)
     set_source_files_properties(
         ${E2FS_RESIZE_DIR}/resize2fs.o

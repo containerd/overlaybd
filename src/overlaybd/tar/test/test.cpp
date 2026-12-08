@@ -23,12 +23,18 @@
 #include <photon/fs/extfs/extfs.h>
 #include <photon/common/alog.h>
 #include <photon/common/alog-stdstring.h>
+#include <algorithm>
 #include <vector>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zlib.h>
+#include <zstd.h>
 #include "../../gzindex/gzfile.h"
 #include "../../lsmt/file.h"
 #include "../libtar.h"
 #include "../tar_file.cpp"
 #include "../../gzip/gz.h"
+#include "../../zstd/zstdfile.h"
 #include "../../../tools/sha256file.h"
 
 
@@ -642,6 +648,229 @@ public:
     off_t last_offset = -1;
     off_t last_len = 0;
 };
+
+// Bytes that do not compress, the same in each run.
+static std::string noise(size_t n, uint32_t seed) {
+    std::string s(n, 0);
+    for (auto &c : s) {
+        seed = seed * 1664525u + 1013904223u;
+        c = (char)(seed >> 24);
+    }
+    return s;
+}
+
+// Reads `file` to its end. The first reads have the sizes in `sizes`, and the
+// last size repeats. Returns the number of bytes, or -1 when a read fails.
+static ssize_t read_to_end(photon::fs::IFile *file, const std::vector<size_t> &sizes,
+                           std::string *out = nullptr) {
+    std::vector<char> buf(*std::max_element(sizes.begin(), sizes.end()));
+    ssize_t total = 0;
+    for (size_t i = 0;; i++) {
+        auto ret = file->read(buf.data(), sizes[std::min(i, sizes.size() - 1)]);
+        if (ret < 0)
+            return -1;
+        if (ret == 0)
+            return total;
+        if (out)
+            out->append(buf.data(), ret);
+        total += ret;
+    }
+}
+
+// A gzip layer file that ends in a member is not complete. zlib gives the
+// bytes that it has and no error, thus the reader has to ask for the error.
+TEST_F(TarTest, gzip_layer_cut_in_a_member) {
+    // as in a tar: a header, a file that does not compress, a header
+    const std::string plain = std::string(512, 'h') + noise(32768, 1) + std::string(512, 't');
+    const std::string path = workdir + "/cut.gz";
+    filelist.push_back("cut.gz");
+    auto gz = gzopen(path.c_str(), "wb");
+    ASSERT_NE(nullptr, gz);
+    ASSERT_EQ((int)plain.size(), gzwrite(gz, plain.data(), plain.size()));
+    ASSERT_EQ(Z_OK, gzclose(gz));
+    struct stat st;
+    ASSERT_EQ(0, ::stat(path.c_str(), &st));
+
+    // the reads of a tar reader, small reads, and one large read
+    const std::vector<std::vector<size_t>> patterns = {{512, 32768, 512}, {4096}, {1 << 20}};
+    for (auto &sizes : patterns) {
+        auto file = open_gzfile_adaptor(path.c_str());
+        ASSERT_NE(nullptr, file);
+        std::string out;
+        EXPECT_EQ((ssize_t)plain.size(), read_to_end(file, sizes, &out));
+        EXPECT_EQ(plain, out);
+        delete file;
+    }
+    // each length near the two ends of the file, and each 61st length between
+    for (off_t len = st.st_size - 1; len >= 2;
+         len -= (len > st.st_size - 700 || len <= 64) ? 1 : 61) {
+        ASSERT_EQ(0, ::truncate(path.c_str(), len));
+        for (auto &sizes : patterns) {
+            auto file = open_gzfile_adaptor(path.c_str());
+            ASSERT_NE(nullptr, file);
+            EXPECT_EQ(-1, read_to_end(file, sizes)) << "cut to " << len << " of " << st.st_size
+                                                    << " bytes, first read of " << sizes[0];
+            delete file;
+        }
+    }
+}
+
+// A zstd layer file that ends in a frame is not complete. The decoder gives
+// the bytes that it has and asks for more input.
+TEST_F(TarTest, zstd_layer_cut_in_a_frame) {
+    // two frames: a complete file can end after the first one
+    const std::string first(3000, 'a'), second = noise(3000, 2);
+    std::vector<char> packed(ZSTD_compressBound(first.size()) + ZSTD_compressBound(second.size()));
+    auto size1 = ZSTD_compress(packed.data(), packed.size(), first.data(), first.size(), 3);
+    ASSERT_FALSE(ZSTD_isError(size1));
+    auto size2 = ZSTD_compress(packed.data() + size1, packed.size() - size1, second.data(),
+                               second.size(), 3);
+    ASSERT_FALSE(ZSTD_isError(size2));
+    const size_t size = size1 + size2;
+
+    auto fn = "cut.zst";
+    filelist.push_back(fn);
+    auto read = [&](size_t len, size_t chunk, std::string *out) {
+        auto file = fs->open(fn, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        EXPECT_EQ((ssize_t)len, file->pwrite(packed.data(), len, 0));
+        auto zstd = open_zstdfile_adaptor(file, true);
+        auto ret = read_to_end(zstd, {chunk}, out);
+        delete zstd;
+        return ret;
+    };
+    for (size_t chunk : {(size_t)4096, (size_t)1 << 20}) {
+        std::string out;
+        EXPECT_EQ((ssize_t)(first.size() + second.size()), read(size, chunk, &out));
+        EXPECT_EQ(first + second, out);
+        out.clear();
+        EXPECT_EQ((ssize_t)first.size(), read(size1, chunk, &out));
+        EXPECT_EQ(first, out);
+        for (size_t len = 1; len < size; len++) {
+            if (len == size1)
+                continue;
+            EXPECT_EQ(-1, read(len, chunk, nullptr)) << "cut to " << len << " of " << size
+                                                     << " bytes, reads of " << chunk;
+        }
+    }
+}
+
+// The header of a commit is part of the digest of the layer, thus its mode
+// must not come from the umask of the process.
+TEST_F(TarTest, tar_header_mode_is_fixed) {
+    auto fn = "mode";
+    filelist.push_back(fn);
+    auto tarfs = new_tar_fs_adaptor(fs);
+    auto mask = umask(077);
+    auto file = tarfs->open(fn, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    umask(mask);
+    ASSERT_NE(nullptr, file);
+    EXPECT_EQ(5, file->write("12345", 5));
+    delete file;
+
+    file = fs->open(fn, O_RDONLY);
+    ASSERT_NE(nullptr, file);
+    DEFER(delete file);
+    TarHeader header;
+    ASSERT_EQ((ssize_t)T_BLOCKSIZE, file->pread(&header, T_BLOCKSIZE, 2 * T_BLOCKSIZE));
+    EXPECT_EQ((long)(S_IFREG | 0644), strtol(header.mode, nullptr, 8));
+}
+
+// extract_all() stops at the end blocks of the archive. A gzip or zstd file
+// checks its last bytes only when they are read, thus drain() reads on.
+TEST_F(TarTest, drain_checks_the_end_of_a_compressed_layer) {
+    auto imgfn = "drain.img";
+    filelist.push_back(imgfn);
+    auto imgfile = fs->open(imgfn, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    ASSERT_NE(nullptr, imgfile);
+    DEFER(delete imgfile);
+    ASSERT_EQ(0, imgfile->ftruncate(IMAGE_SIZE));
+    ASSERT_EQ(0, make_extfs(imgfile));
+    auto target = new_extfs(imgfile, false);
+    ASSERT_NE(nullptr, target);
+    DEFER(delete target);
+
+    // A tar with one file and its end blocks, and zeros after them. The zeros
+    // are longer than the buffers of the decoders, so the reader of the tar
+    // does not come to the end of the compressed file.
+    filelist.push_back("drain.tar");
+    {
+        TarBuilder builder(fs, "drain.tar", "");
+        ASSERT_TRUE(builder.ok());
+        builder.add_file("drained", std::string(3000, 'd'));
+    }
+    std::string tar;
+    {
+        auto file = fs->open("drain.tar", O_RDONLY);
+        ASSERT_NE(nullptr, file);
+        ASSERT_GT(read_to_end(file, {4096}, &tar), 0);
+        delete file;
+    }
+    const std::string zeros(1 << 20, 0);
+
+    typedef std::pair<int, int> Result; // of extract_all() and of drain()
+    auto extract = [&](photon::fs::IFile *src) {
+        UnTar untar(src, target, 0, 4096);
+        int extracted = untar.extract_all();
+        return Result(extracted, extracted == 0 ? untar.drain() : -1);
+    };
+
+    // gzip: the checksum and the length are the last 8 bytes
+    const std::string path = workdir + "/drain.tar.gz";
+    filelist.push_back("drain.tar.gz");
+    auto gz = gzopen(path.c_str(), "wb");
+    ASSERT_NE(nullptr, gz);
+    ASSERT_EQ((int)tar.size(), gzwrite(gz, tar.data(), tar.size()));
+    ASSERT_EQ((int)zeros.size(), gzwrite(gz, zeros.data(), zeros.size()));
+    ASSERT_EQ(Z_OK, gzclose(gz));
+    struct stat st;
+    ASSERT_EQ(0, ::stat(path.c_str(), &st));
+    auto gzip = [&] {
+        auto src = open_gzfile_adaptor(path.c_str());
+        EXPECT_NE(nullptr, src);
+        auto result = extract(src);
+        delete src;
+        return result;
+    };
+    EXPECT_EQ(Result(0, 0), gzip());
+    {
+        auto file = fs->open("drain.tar.gz", O_RDWR);
+        ASSERT_NE(nullptr, file);
+        char byte;
+        ASSERT_EQ(1, file->pread(&byte, 1, st.st_size - 8));
+        byte ^= 0x55;
+        ASSERT_EQ(1, file->pwrite(&byte, 1, st.st_size - 8));
+        delete file;
+    }
+    EXPECT_EQ(Result(0, -1), gzip()) << "a wrong checksum";
+    ASSERT_EQ(0, ::truncate(path.c_str(), st.st_size - 4));
+    EXPECT_EQ(Result(0, -1), gzip()) << "cut in the last 8 bytes";
+
+    // zstd: the tar in the first block of a frame, the zeros in the next ones,
+    // and a checksum in the last 4 bytes
+    std::vector<char> packed(ZSTD_compressBound(tar.size() + zeros.size()));
+    auto cctx = ZSTD_createCCtx();
+    ASSERT_NE(nullptr, cctx);
+    ASSERT_FALSE(ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1)));
+    ZSTD_outBuffer out = {packed.data(), packed.size(), 0};
+    ZSTD_inBuffer in = {tar.data(), tar.size(), 0};
+    ASSERT_EQ(0u, ZSTD_compressStream2(cctx, &out, &in, ZSTD_e_flush));
+    in = {zeros.data(), zeros.size(), 0};
+    ASSERT_EQ(0u, ZSTD_compressStream2(cctx, &out, &in, ZSTD_e_end));
+    ZSTD_freeCCtx(cctx);
+    filelist.push_back("drain.tar.zst");
+    auto zstd = [&](size_t len) {
+        auto file = fs->open("drain.tar.zst", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        EXPECT_EQ((ssize_t)len, file->pwrite(packed.data(), len, 0));
+        auto src = open_zstdfile_adaptor(file, true);
+        auto result = extract(src);
+        delete src;
+        return result;
+    };
+    EXPECT_EQ(Result(0, 0), zstd(out.pos));
+    EXPECT_EQ(Result(0, -1), zstd(out.pos - 2)) << "cut in the last 4 bytes";
+    packed[out.pos - 1] ^= 0x55;
+    EXPECT_EQ(Result(0, -1), zstd(out.pos)) << "a wrong checksum";
+}
 
 TEST_F(TarTest, tar_fallocate_whole_file) {
     const std::string fn = "fallocate.tar";

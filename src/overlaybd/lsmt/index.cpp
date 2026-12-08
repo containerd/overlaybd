@@ -1014,7 +1014,10 @@ static bool verify_mapping_order(const SegmentMapping *pmappings, size_t n) {
 }
 inline bool within(uint64_t x, uint64_t y, uint64_t begin, uint64_t end, uint32_t zeroed = 0) {
     if (zeroed) {
-        return (begin <= x) && (x <= end);
+        // A zeroed record has no data in the file, thus its offset does
+        // not have to be in the file. AgentENV writes an offset of all
+        // ones in such a record.
+        return true;
     }
     return (begin <= x) && (x < end) && (begin < y) && (y <= end);
 }

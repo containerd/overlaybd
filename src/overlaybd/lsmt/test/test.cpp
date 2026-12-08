@@ -924,6 +924,248 @@ TEST_F(HybridFileTest, close_seal_flush_error_retry) {
     delete sealed;
 }
 
+// An index file that ends in a record is damaged. The loader took each byte
+// after the header into a buffer that holds only the complete records.
+TEST_F(FileTest, reject_rw_index_cut_in_a_record) {
+    auto rw = create_file_rw();
+    ASSERT_NE(nullptr, rw);
+    ALIGNED_MEM4K(wbuf, ALIGNMENT4K);
+    memset(wbuf, 0x5a, ALIGNMENT4K);
+    ASSERT_EQ((ssize_t)ALIGNMENT4K, rw->pwrite(wbuf, ALIGNMENT4K, 0));
+    ASSERT_EQ((ssize_t)ALIGNMENT4K, rw->pwrite(wbuf, ALIGNMENT4K, 2 * ALIGNMENT4K));
+    delete rw;
+
+    auto size = file_size(lfs, idx_name.back().c_str());
+    ASSERT_EQ((ssize_t)(HeaderTrailer::SPACE + 2 * sizeof(SegmentMapping)), size);
+    auto fdata = lfs->open(data_name.back().c_str(), O_RDWR, S_IRWXU);
+    auto findex = lfs->open(idx_name.back().c_str(), O_RDWR, S_IRWXU);
+    ASSERT_NE(nullptr, fdata);
+    ASSERT_NE(nullptr, findex);
+    auto complete = LSMT::open_file_rw(fdata, findex, false);
+    EXPECT_NE(nullptr, complete);
+    delete complete;
+
+    ASSERT_EQ(0, findex->ftruncate(size - sizeof(SegmentMapping) / 2));
+    EXPECT_EQ(nullptr, LSMT::open_file_rw(fdata, findex, false));
+    delete fdata;
+    delete findex;
+}
+
+// A zeroed record has no data in the file, thus its offset can be any value.
+// Other writers of the format put an offset of all ones there.
+TEST(Index, zeroed_mapping_with_any_offset) {
+    SegmentMapping mappings[] = {{0, 8, 8}, {8, 8, SegmentMapping::MAX_MOFFSET}, {16, 8, 16}};
+    mappings[1].zeroed = 1;
+    auto index = create_memory_index0(mappings, LEN(mappings), 8, 24);
+    ASSERT_NE(nullptr, index);
+    delete index;
+    // a record with data must be in the data area
+    mappings[1].zeroed = 0;
+    EXPECT_EQ(nullptr, create_memory_index0(mappings, LEN(mappings), 8, 24));
+}
+
+// A file whose next preads each return half of the bytes (`shorts` times).
+// The pread after them returns all bytes (REST_COMES), the end of the file,
+// or an error.
+class ShortPreadFile : public photon::fs::ForwardFile_Ownership {
+public:
+    enum { IDLE, SHORT, REST_COMES, REST_IS_EOF, REST_FAILS };
+    int next = IDLE, rest = IDLE, shorts = 0;
+    explicit ShortPreadFile(IFile *file) : ForwardFile_Ownership(file, true) {
+    }
+    void arm(int rest_mode, int short_reads = 1) {
+        next = SHORT;
+        rest = rest_mode;
+        shorts = short_reads;
+    }
+    virtual ssize_t pread(void *buf, size_t count, off_t offset) override {
+        auto mode = next;
+        if (mode == SHORT)
+            next = (--shorts > 0) ? SHORT : rest;
+        else
+            next = IDLE;
+        if (mode == SHORT)
+            return m_file->pread(buf, count / 2, offset);
+        if (mode == REST_IS_EOF)
+            return 0;
+        if (mode == REST_FAILS) {
+            errno = EIO;
+            return -1;
+        }
+        return m_file->pread(buf, count, offset);
+    }
+};
+
+// A read of a layer that comes back short is complete only when its rest
+// comes. Old bytes or zeros in the rest passed as data.
+TEST_F(FileTest, short_read_of_a_layer) {
+    auto rw = create_file_rw();
+    ASSERT_NE(nullptr, rw);
+    ALIGNED_MEM4K(wbuf, 2 * ALIGNMENT4K);
+    memset(wbuf, 0x5a, ALIGNMENT4K);
+    memset(wbuf + ALIGNMENT4K, 0x6b, ALIGNMENT4K);
+    // The second block goes to the data file first. Its record does not merge
+    // with the record of the first block, thus one read has two segments.
+    ASSERT_EQ((ssize_t)ALIGNMENT4K, rw->pwrite(wbuf + ALIGNMENT4K, ALIGNMENT4K, ALIGNMENT4K));
+    ASSERT_EQ((ssize_t)ALIGNMENT4K, rw->pwrite(wbuf, ALIGNMENT4K, 0));
+    ASSERT_EQ(0, rw->close_seal());
+    delete rw;
+
+    auto fdata = new ShortPreadFile(lfs->open(data_name.back().c_str(), O_RDONLY));
+    auto ro = LSMT::open_file_ro(fdata, true);
+    ASSERT_NE(nullptr, ro);
+    ALIGNED_MEM4K(rbuf, 2 * ALIGNMENT4K);
+
+    memset(rbuf, 0, 2 * ALIGNMENT4K);
+    fdata->arm(ShortPreadFile::REST_COMES);
+    EXPECT_EQ((ssize_t)(2 * ALIGNMENT4K), ro->pread(rbuf, 2 * ALIGNMENT4K, 0));
+    EXPECT_EQ(0, memcmp(wbuf, rbuf, 2 * ALIGNMENT4K));
+
+    fdata->arm(ShortPreadFile::REST_IS_EOF);
+    EXPECT_EQ(-1, ro->pread(rbuf, 2 * ALIGNMENT4K, 0));
+
+    fdata->arm(ShortPreadFile::REST_FAILS);
+    EXPECT_EQ(-1, ro->pread(rbuf, 2 * ALIGNMENT4K, 0));
+
+    // a read can come back short more than one time
+    memset(rbuf, 0, 2 * ALIGNMENT4K);
+    fdata->arm(ShortPreadFile::REST_COMES, 3);
+    EXPECT_EQ((ssize_t)(2 * ALIGNMENT4K), ro->pread(rbuf, 2 * ALIGNMENT4K, 0));
+    EXPECT_EQ(0, memcmp(wbuf, rbuf, 2 * ALIGNMENT4K));
+
+    fdata->arm(ShortPreadFile::REST_IS_EOF, 3);
+    EXPECT_EQ(-1, ro->pread(rbuf, 2 * ALIGNMENT4K, 0));
+
+    fdata->arm(ShortPreadFile::REST_FAILS, 3);
+    EXPECT_EQ(-1, ro->pread(rbuf, 2 * ALIGNMENT4K, 0));
+    delete ro;
+}
+
+// A file that has room for `room` more bytes, as a file system that fills up.
+class FullFile : public photon::fs::ForwardFile_Ownership {
+public:
+    ssize_t room;
+    FullFile(IFile *file, ssize_t room) : ForwardFile_Ownership(file, true), room(room) {
+    }
+    bool take(size_t count) {
+        if ((ssize_t)count > room) {
+            errno = ENOSPC;
+            return false;
+        }
+        room -= count;
+        return true;
+    }
+    virtual ssize_t write(const void *buf, size_t count) override {
+        return take(count) ? m_file->write(buf, count) : -1;
+    }
+    virtual ssize_t pwrite(const void *buf, size_t count, off_t offset) override {
+        return take(count) ? m_file->pwrite(buf, count, offset) : -1;
+    }
+};
+
+// A commit must not report success when a write of the sealed layer fails.
+// The write of an index block was tested only with an assert.
+TEST_F(FileTest, commit_to_a_full_file) {
+    auto rw = create_file_rw();
+    ASSERT_NE(nullptr, rw);
+    ALIGNED_MEM4K(wbuf, ALIGNMENT4K);
+    for (int i = 0; i < 8; i++) {
+        memset(wbuf, 0x30 + i, ALIGNMENT4K);
+        ASSERT_EQ((ssize_t)ALIGNMENT4K, rw->pwrite(wbuf, ALIGNMENT4K, (off_t)i * 3 * ALIGNMENT4K));
+    }
+    auto commit = [&](ssize_t room) {
+        auto out = new FullFile(lfs->open(fnnew, O_RDWR | O_CREAT | O_TRUNC, S_IRWXU), room);
+        CommitArgs args(out);
+        auto ret = rw->commit(args);
+        delete out;
+        return ret;
+    };
+    ASSERT_EQ(0, commit(INT32_MAX));
+    auto size = file_size(lfs, fnnew);
+    ASSERT_GT(size, (ssize_t)(8 * ALIGNMENT4K));
+    for (ssize_t room = 0; room < size; room += ALIGNMENT) {
+        EXPECT_NE(0, commit(room)) << "room for " << room << " of " << size << " bytes";
+    }
+    delete rw;
+}
+
+// A file whose fsync or close can fail. It counts the close calls, and its
+// destructor sets `deleted`.
+class FailSyncCloseFile : public photon::fs::ForwardFile_Ownership {
+public:
+    bool fail_fsync = false, fail_close = false;
+    int closes = 0;
+    bool *deleted;
+    FailSyncCloseFile(IFile *file, bool *deleted)
+        : ForwardFile_Ownership(file, true), deleted(deleted) {
+    }
+    ~FailSyncCloseFile() {
+        *deleted = true;
+    }
+    virtual int fsync() override {
+        if (fail_fsync) {
+            errno = EIO;
+            return -1;
+        }
+        return m_file->fsync();
+    }
+    virtual int fdatasync() override {
+        return fsync();
+    }
+    virtual int close() override {
+        closes++;
+        if (fail_close) {
+            errno = EIO;
+            return -1;
+        }
+        return m_file->close();
+    }
+};
+
+// A destructor cannot report a failed fsync or close of the data file or of
+// the index file of a writable layer. fsync() and close() return it. After a
+// failed close the layer forgets the file: the kernel has released the
+// descriptor, and a second close can close the descriptor of another file.
+// A sparse layer does the same as an append layer.
+TEST_F(FileTest, fsync_and_close_report_a_failure) {
+    for (int i = 0; i < 4; i++) {
+        const bool bad_is_index = i & 1;
+        const auto rw_type = (i & 2) ? RWType::Sparse : RWType::Append;
+        name_next_layer();
+        bool data_deleted = false, index_deleted = false;
+        const int flags = O_RDWR | O_CREAT | O_TRUNC;
+        auto fdata = new FailSyncCloseFile(lfs->open(data_name.back().c_str(), flags, S_IRWXU),
+                                           &data_deleted);
+        auto findex = new FailSyncCloseFile(lfs->open(idx_name.back().c_str(), flags, S_IRWXU),
+                                            &index_deleted);
+        LayerInfo args(fdata, findex);
+        args.virtual_size = vsize;
+        args.rw_type = rw_type;
+        auto file = ::create_file_rw(args, true);
+        ASSERT_NE(nullptr, file);
+        auto bad = bad_is_index ? findex : fdata;
+        auto &bad_deleted = bad_is_index ? index_deleted : data_deleted;
+        auto &good_deleted = bad_is_index ? data_deleted : index_deleted;
+
+        EXPECT_EQ(0, file->fsync());
+        bad->fail_fsync = true;
+        EXPECT_EQ(-1, file->fsync());
+        bad->fail_fsync = false;
+
+        bad->fail_close = true;
+        errno = 0;
+        EXPECT_EQ(-1, file->close());
+        EXPECT_EQ(EIO, errno);
+        EXPECT_EQ(1, bad->closes);
+        delete file;
+        EXPECT_EQ(1, bad->closes);
+        EXPECT_FALSE(bad_deleted);
+        EXPECT_TRUE(good_deleted);
+        if (!bad_deleted)
+            delete bad;
+    }
+}
+
 TEST_F(HybridFileTest, direct_io_alignment_policy) {
     ALIGNED_MEM4K(wbuf, ALIGNMENT4K);
     memset(wbuf, 0x6b, ALIGNMENT4K);

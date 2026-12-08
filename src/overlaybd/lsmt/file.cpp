@@ -487,7 +487,9 @@ static int compact(const CompactOptions &opt, atomic_uint64_t &compacted_idx_siz
     while (p < (ssize_t)compact_index.size()) {
         memcpy(raw, &compact_index[p], ALIGNMENT4K);
         ret = dest_file->write(raw, ALIGNMENT4K);
-        assert(ret == ALIGNMENT4K);
+        if (ret != (ssize_t)ALIGNMENT4K) {
+            LOG_ERRNO_RETURN(0, -1, "failed to write index.");
+        }
         writen += ret;
         p += N;
     }
@@ -669,20 +671,33 @@ public:
                 ssize_t size = m.length * ALIGNMENT;
                 // LOG_DEBUG("offset: `, length: `", m.moffset, size);
                 ssize_t ret = m_files[m.tag]->pread(buf, size, m.moffset * ALIGNMENT);
-                if (ret < size) {
-                    if (ret < 0) {
-                        LOG_ERRNO_RETURN(0, -1,
-                                         "failed to read from `-th file ( ` pread return: ` < size: `)",
-                                         m.tag, m_files[m.tag], ret, size);
+                // A read can come back short more than one time. The rest
+                // must come: a caller takes a result that is not negative as
+                // a full read. A file that ends in a mapping has lost data.
+                // Zeros in its place can pass as a block: a block bitmap of
+                // zeros says that each block is free. Only a turboOCI layer
+                // can map data past the end of a file (of its tar file), and
+                // that part reads as zeros.
+                while (ret >= 0 && ret < size) {
+                    ssize_t more = m_files[m.tag]->pread((char *)buf + ret, size - ret,
+                                                         m.moffset * ALIGNMENT + ret);
+                    if (more > 0) {
+                        ret += more;
+                        continue;
                     }
-                    size_t ret2 = m_files[m.tag]->pread((char *)buf + ret, size - ret, m.moffset * ALIGNMENT + ret);
-                    if (ret2) {
-                        LOG_ERRNO_RETURN(0, (int)ret,
-                                         "failed to read from `-th file ( ` pread return: ` < size: `)",
-                                         m.tag, m_files[m.tag], ret, size);
-                    } else {
+                    if (more == 0 && (m_filetype == LSMTFileType::WarpFileRO ||
+                                      m_filetype == LSMTFileType::WarpFile)) {
                         memset((char *)buf + ret, 0, size - ret);
+                        break;
                     }
+                    if (more == 0)
+                        errno = EIO; // no call failed: the file ends in the mapping
+                    ret = -1;
+                }
+                if (ret < 0) {
+                    LOG_ERRNO_RETURN(0, -1,
+                                     "failed to read from `-th file ( ` pread return: ` < size: `)",
+                                     m.tag, m_files[m.tag], ret, size);
                 }
                 lsmt_io_size.fetch_add((uint64_t)ret, memory_order_relaxed);
                 lsmt_io_cnt.fetch_add(1, memory_order_relaxed);
@@ -824,6 +839,22 @@ public:
             return -1;
         m_buffer.resize(buffer_size);
         return 0;
+    }
+
+    // Closes the index file, when the log owns it, and returns the result:
+    // the destructor cannot report a failed close. After a failed close the
+    // log forgets the file, see LSMTFile::close().
+    int close() {
+        int error = 0;
+        {
+            photon::scoped_lock lock(m_mtx);
+            if (!m_ownership || m_file == nullptr || m_file->close() == 0)
+                return 0;
+            error = errno;
+            m_file = nullptr;
+        }
+        errno = error;
+        return -1;
     }
 
 private:
@@ -1013,8 +1044,32 @@ public:
         LOG_DEBUG("ownership:`, m_log:`", m_file_ownership, m_log);
         if (flush_index_log() != 0)
             return -1;
+        int close_ret = 0, close_errno = 0;
+        auto failed = [&] {
+            if (close_ret == 0) {
+                close_ret = -1;
+                close_errno = errno;
+            }
+        };
+        // A destructor does not report a failed close.
+        if (m_log && m_log->close() != 0)
+            failed();
         safe_delete(m_log);
-        return LSMTReadOnlyFile::close();
+        // After a failed close the kernel has released the descriptor, but
+        // the file object keeps its number, and its next close() and its
+        // destructor close that number again. It can be the descriptor of
+        // another file by then. Thus this object forgets a file whose close
+        // failed: nothing closes or deletes it after that.
+        if (m_file_ownership && m_rw_tag < m_files.size() && m_files[m_rw_tag] &&
+            m_files[m_rw_tag]->close() != 0) {
+            failed();
+            m_files[m_rw_tag] = nullptr;
+        }
+        LSMTReadOnlyFile::close();
+        // The error is that of the first close that failed.
+        if (close_ret != 0)
+            errno = close_errno;
+        return close_ret;
     }
     // returns appended offset when success, 0 otherwise
     static off_t append(IFile *file, const void *buf, size_t count) {
@@ -1219,6 +1274,9 @@ public:
         }
         Lock rwlock(m_rw_mtx);
         off_t pos = m_files[m_rw_tag]->lseek(0, SEEK_END);
+        if (pos < 0) {
+            LOG_ERRNO_RETURN(0, -1, "lseek failed, file:`", m_files[m_rw_tag]);
+        }
         m.moffset = (uint64_t)(pos / ALIGNMENT);
         LOG_DEBUG(m);
         return commit_mapping(m, [&] { index_insert(m); });
@@ -1279,7 +1337,11 @@ public:
             mapping.reset(m_index0->dump(ALIGNMENT));
             index_size = m_index0->size();
         }
-        uint64_t index_offset = m_files[m_rw_tag]->lseek(0, SEEK_END);
+        off_t pos = m_files[m_rw_tag]->lseek(0, SEEK_END);
+        if (pos < 0) {
+            LOG_ERRNO_RETURN(0, -1, "lseek failed, file:`", m_files[m_rw_tag]);
+        }
+        uint64_t index_offset = pos;
         ssize_t index_bytes = index_size * sizeof(SegmentMapping);
         index_bytes = (index_bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
         auto ret = m_files[m_rw_tag]->pwrite(mapping.get(), index_bytes, index_offset);
@@ -1316,9 +1378,12 @@ public:
         auto commit_ret = flush_index_log();
         if (commit_ret != 0)
             return commit_ret;
-        m_files[m_rw_tag]->fsync();
-        if (m_log)
-            m_log->file()->fsync();
+        if (m_files[m_rw_tag]->fsync() != 0) {
+            LOG_ERRNO_RETURN(0, -1, "failed to sync the data file");
+        }
+        if (m_log && m_log->file()->fsync() != 0) {
+            LOG_ERRNO_RETURN(0, -1, "failed to sync the index file");
+        }
         return 0;
     }
     virtual int fdatasync() override {
@@ -1466,11 +1531,6 @@ public:
 
     LSMTSparseFile() {
         m_filetype = LSMTFileType::SparseRW;
-    }
-
-    virtual int close() override {
-        safe_delete(m_log);
-        return LSMTReadOnlyFile::close();
     }
 
     virtual ssize_t pwrite(const void *buf, size_t count, off_t offset) override {
@@ -1820,6 +1880,11 @@ static SegmentMapping *do_load_index(IFile *file, HeaderTrailer *pheader_trailer
         if (pht->index_offset != HeaderTrailer::SPACE)
             LOG_ERROR_RETURN(0, nullptr, "index offset wrong");
         index_bytes = stat.st_size - HeaderTrailer::SPACE;
+        // The buffer below has the size of the complete records, and the
+        // read below takes each byte of the file after the header: a file
+        // that ends in a record wrote past the end of the buffer.
+        if (index_bytes % sizeof(SegmentMapping) != 0)
+            LOG_ERROR_RETURN(0, nullptr, "the index file ends in a record");
         pht->index_size = index_bytes / sizeof(SegmentMapping);
 
         if (pht->index_size > MAX_LSMT_INDEX_SIZE)

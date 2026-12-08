@@ -75,6 +75,23 @@ public:
         if (m_upper_file) delete m_upper_file;
     }
 
+    // The destructor does not report a failed close of the files of the
+    // writable layer. The download thread and the prefetcher use the layers,
+    // thus they stop first, as in the destructor.
+    int close() override {
+        m_status = -1;
+        if (dl_thread_jh != nullptr) {
+            photon::thread_join(dl_thread_jh);
+            dl_thread_jh = nullptr;
+        }
+        delete m_prefetcher;
+        m_prefetcher = nullptr;
+        int ret = m_file ? m_file->close() : 0;
+        if (m_upper_file && m_upper_file->close() != 0)
+            ret = -1;
+        return ret;
+    }
+
     int fstat(struct stat *buf) override {
         int ret = m_file->fstat(buf);
         if (ret != 0)
