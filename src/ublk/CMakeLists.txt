@@ -6,6 +6,7 @@ add_library(ublk_frontend_lib
     ublk_device.cpp
     cli.cpp
     config_patch.cpp
+    state_store.cpp
     ublkd_protocol.cpp
     pool_placeholder.cpp
     blkdev_hygiene.cpp

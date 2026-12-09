@@ -130,6 +130,80 @@ int ublkd_parse_acquire(const std::string &body, UblkdAcquireRequest &req,
     return 0;
 }
 
+int ublkd_parse_recover(const std::string &body, UblkdRecoverRequest &req,
+                        std::string &err) {
+    rapidjson::Document doc;
+    doc.Parse(body.c_str());
+    if (doc.HasParseError() || !doc.IsObject()) {
+        err = "request body is not a JSON object";
+        return -1;
+    }
+    if (!doc.HasMember("dev_id") || !doc["dev_id"].IsInt() || doc["dev_id"].GetInt() < 0) {
+        err = "missing or invalid field: dev_id";
+        return -1;
+    }
+    req.dev_id = doc["dev_id"].GetInt();
+    if (!doc.HasMember("config") || !doc["config"].IsString() ||
+        doc["config"].GetStringLength() == 0) {
+        err = "missing required field: config";
+        return -1;
+    }
+    req.config = doc["config"].GetString();
+    if (doc.HasMember("mode")) {
+        if (!doc["mode"].IsString()) {
+            err = "mode must be a string";
+            return -1;
+        }
+        req.mode = doc["mode"].GetString();
+        if (req.mode != "shared" && req.mode != "exclusive") {
+            err = "mode must be 'shared' or 'exclusive'";
+            return -1;
+        }
+    }
+    if (doc.HasMember("refcount")) {
+        if (!doc["refcount"].IsInt() || doc["refcount"].GetInt() < 1) {
+            err = "refcount must be an integer >= 1";
+            return -1;
+        }
+        req.refcount = doc["refcount"].GetInt();
+    }
+    if (req.mode == "exclusive" && req.refcount != 1) {
+        err = "exclusive mode requires refcount == 1";
+        return -1;
+    }
+    if (doc.HasMember("timeout_sec")) {
+        if (!doc["timeout_sec"].IsInt() || doc["timeout_sec"].GetInt() < 1 ||
+            doc["timeout_sec"].GetInt() > 600) {
+            err = "timeout_sec must be an integer in [1, 600]";
+            return -1;
+        }
+        req.timeout_sec = doc["timeout_sec"].GetInt();
+    }
+    return 0;
+}
+
+int ublkd_parse_shutdown(const std::string &body, UblkdShutdownRequest &req,
+                         std::string &err) {
+    req = UblkdShutdownRequest{};
+    if (body.empty())
+        return 0;
+    rapidjson::Document doc;
+    doc.Parse(body.c_str());
+    if (doc.HasParseError() || !doc.IsObject()) {
+        err = "request body is not a JSON object";
+        return -1;
+    }
+    if (doc.HasMember("detach")) {
+        if (!doc["detach"].IsBool()) {
+            err = "detach must be a boolean";
+            return -1;
+        }
+        req.has_detach = true;
+        req.detach = doc["detach"].GetBool();
+    }
+    return 0;
+}
+
 static std::string dump(const rapidjson::Document &doc) {
     rapidjson::StringBuffer sb;
     rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
@@ -203,12 +277,13 @@ std::string ublkd_msg_list(const std::vector<UblkdDeviceInfo> &devices) {
     return dump(doc);
 }
 
-std::string ublkd_msg_ping(const std::string &version) {
+std::string ublkd_msg_ping(const std::string &version, const std::string &recovery) {
     rapidjson::Document doc;
     doc.SetObject();
     auto &a = doc.GetAllocator();
     doc.AddMember("ok", true, a);
     doc.AddMember("version", rapidjson::Value(version.c_str(), a), a);
+    doc.AddMember("recovery", rapidjson::Value(recovery.c_str(), a), a);
     return dump(doc);
 }
 

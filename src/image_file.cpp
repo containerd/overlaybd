@@ -415,7 +415,7 @@ IFile *ImageFile::__open_ro_target_remote(const std::string &dir, const std::str
     url += data_digest;
 
     LOG_INFO("open file from remotefs: `", url);
-    IFile *remote_file = image_service.global_fs.remote_fs->open(url.c_str(), O_RDONLY);
+    IFile *remote_file = m_remote_fs->open(url.c_str(), O_RDONLY);
     if (!remote_file) {
         if (errno == EPERM)
             set_auth_failed();
@@ -455,7 +455,7 @@ IFile *ImageFile::__open_ro_remote(const std::string &dir, const std::string &di
                                     (conf.repoBlobUrl().back() != '/') ? "/" : "", digest);
 
     LOG_INFO("open file from remotefs: `, size: `", url, size);
-    IFile *remote_file = image_service.global_fs.remote_fs->open(url.c_str(), O_RDONLY);
+    IFile *remote_file = m_remote_fs->open(url.c_str(), O_RDONLY);
     if (!remote_file) {
         std::string err_msg;
         get_error_msg(errno, err_msg);
@@ -1048,6 +1048,9 @@ SUCCESS_EXIT:
             return -1;
         }
     }
+    // Publish running state before spawning background download / prefetch
+    // coroutines so cross-vCPU teardown cannot race with initialization.
+    m_status.store(1, std::memory_order_release);
     if (conf.download().enable() && !record_no_download) {
         start_bk_dl_thread();
     }
@@ -1070,18 +1073,18 @@ int ImageFile::compact(IFile *as) {
 }
 
 void ImageFile::set_auth_failed() {
-    if (m_status == 0) // only set exit in image boot phase
+    int expected = 0;
+    if (m_status.compare_exchange_strong(expected, -1, std::memory_order_acq_rel)) // only set exit in image boot phase
     {
-        m_status = -1;
         m_exception = "Authentication failed";
     }
 }
 
 template <typename... Ts>
 void ImageFile::set_failed(const Ts &...xs) {
-    if (m_status == 0) // only set exit in image boot phase
+    int expected = 0;
+    if (m_status.compare_exchange_strong(expected, -1, std::memory_order_acq_rel)) // only set exit in image boot phase
     {
-        m_status = -1;
         m_exception = estring().appends(xs...);
     }
 }
@@ -1227,6 +1230,18 @@ int ImageFile::create_snapshot(const char *new_config_path) {
 
     auto data_path = absolute_path(conf.upper().data());
 
+    bool snapshot_prepared = false;
+    bool snapshot_committed = false;
+    if (image_service.on_snapshot_prepare) {
+        if (image_service.on_snapshot_prepare(config_path, new_cfg_bytes) != 0)
+            LOG_ERROR_RETURN(0, -1, "snapshot prepare hook failed for `.", config_path);
+        snapshot_prepared = true;
+    }
+    DEFER({
+        if (snapshot_prepared && image_service.on_snapshot_finish)
+            image_service.on_snapshot_finish(config_path, snapshot_committed);
+    });
+
     // the move record comes first, so a pending `.snapshot` always has a complete one
     if (!move_to.empty() &&
         write_journal(undo_path, snapshot_move_record(data_path, move_to)) != 0)
@@ -1263,6 +1278,7 @@ int ImageFile::create_snapshot(const char *new_config_path) {
         LOG_ERRNO_RETURN(0, -1, "Restack new rwlayer failed.");
     }
 
+    snapshot_committed = true;
     swap_snapshot_layers(upper_file);
     upper_guard.release();
     conf.Swap(new_cfg);
