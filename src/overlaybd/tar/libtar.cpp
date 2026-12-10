@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <utime.h>
 #include <set>
+#include <vector>
 #include <string>
 #include <photon/fs/path.h>
 #include <photon/common/alog-stdstring.h>
@@ -137,6 +138,17 @@ ssize_t UnTar::dump_tar_headers(photon::fs::IFile *as) {
         }
     }
     return count;
+}
+
+int UnTar::drain() {
+    std::vector<char> buf(64 * 1024);
+    ssize_t ret;
+    while ((ret = file->read(buf.data(), buf.size())) > 0) {
+    }
+    if (ret < 0) {
+        LOG_ERRNO_RETURN(0, -1, "failed to read the source to its end");
+    }
+    return 0;
 }
 
 int UnTar::extract_all() {

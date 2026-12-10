@@ -199,6 +199,11 @@ public:
         }
 
     int extract_all();
+    // Reads the rest of the source to its end. extract_all() stops at the end
+    // blocks of the archive, and a gzip or zstd source checks its last bytes
+    // (the checksum, the end of the frame) only when they are read.
+    // Returns -1 when a read fails.
+    int drain();
     // return number of objects in this tarfile
     ssize_t dump_tar_headers(photon::fs::IFile* file);
 

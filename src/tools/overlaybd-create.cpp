@@ -31,6 +31,7 @@
 #include <photon/common/uuid.h>
 #include <photon/photon.h>
 #include "CLI11.hpp"
+#include "watch_failures.h"
 
 using namespace std;
 using namespace photon::fs;
@@ -86,8 +87,10 @@ int main(int argc, char **argv) {
     vsize *= 1024 * 1024 * 1024;
     const auto flag = O_RDWR | O_EXCL | O_CREAT;
     const auto mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
-    IFile* fdata = open_file(data_file_path.c_str(), flag, mode);
-    IFile* findex = open_file(index_file_path.c_str(), flag, mode);
+    // The code that writes these files can drop the result of a read or a
+    // write, see watch_failures.
+    IFile* fdata = watch_failures(open_file(data_file_path.c_str(), flag, mode), true);
+    IFile* findex = watch_failures(open_file(index_file_path.c_str(), flag, mode), true);
     IFile* file = nullptr;
 
     if (raw) {
@@ -112,7 +115,13 @@ int main(int argc, char **argv) {
     }
 
     if (mkfs) {
-        auto aligned = new_aligned_file_adaptor(file, 4096, true, false);
+        // make_extfs can drop a write that the layer code refuses. No call on
+        // the data file or on the index file fails then. The aligned adaptor
+        // is above that file, so that each call that reaches the layer is
+        // seen.
+        auto watched = watch_failures(file, false);
+        DEFER(delete watched);
+        auto aligned = new_aligned_file_adaptor(watched, 4096, true, false);
         if (!aligned) {
             fprintf(stderr, "create aligned adaptor failed\n");
             exit(-1);
@@ -126,8 +135,17 @@ int main(int argc, char **argv) {
 
     if (file && file != fdata)
         delete file;
+    // A destructor does not report a failed close.
+    if (fdata->close() != 0 || findex->close() != 0) {
+        fprintf(stderr, "failed to close the data file or the index file, %s\n", strerror(errno));
+        exit(-1);
+    }
     delete fdata;
     delete findex;
+    if (io_failed()) {
+        fprintf(stderr, "a read or a write of the data file or of the index file failed\n");
+        exit(-1);
+    }
     printf("overlaybd-create has created files SUCCESSFULLY\n");
     return 0;
 }

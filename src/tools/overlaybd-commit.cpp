@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include "CLI11.hpp"
 #include "comm_func.h"
+#include "watch_failures.h"
 #include "../overlaybd/registryfs/registryfs.h"
 
 
@@ -104,6 +105,9 @@ int main(int argc, char **argv) {
     DEFER({photon::fini();});
 
     IFileSystem *lfs = new_localfs_adaptor();
+    // The tar and zfile code can drop the result of a write of the commit
+    // file, see watch_failures.
+    IFileSystem *out_fs = watch_failures(lfs);
 
     IFile* fdata = open_file(lfs, data_file_path.c_str(), O_RDWR, 0);
     IFileRW* fin = nullptr;
@@ -118,6 +122,12 @@ int main(int argc, char **argv) {
     } else {
         IFile* findex = open_file(lfs, index_file_path.c_str(), O_RDONLY, 0);
         fin = open_file_rw(fdata, findex, true);
+    }
+    if (fin == nullptr) {
+        // The layer code gives no object for a layer that it refuses, and
+        // the calls below use the pointer.
+        fprintf(stderr, "failed to open the layer\n");
+        return -1;
     }
 
     if (seal) {
@@ -160,7 +170,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "invalid '--bs' parameters.\n");
             exit(-1);
         }
-        IFileSystem *fs = lfs;
+        IFileSystem *fs = out_fs;
         if (tar) {
             fs = new_tar_fs_adaptor(fs);
         }
@@ -183,7 +193,7 @@ int main(int argc, char **argv) {
         if (algorithm != "" || block_size != 0) {
             fprintf(stderr, "WARNING option '--bs' and '--algorithm' will be ignored without '-z'\n");
         }
-        fout = open_file(lfs, commit_file_path.c_str(),  O_RDWR | O_EXCL | O_CREAT,
+        fout = open_file(out_fs, commit_file_path.c_str(),  O_RDWR | O_EXCL | O_CREAT,
                     S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
         out = fout;
     }
@@ -206,7 +216,12 @@ int main(int argc, char **argv) {
     if (ret < 0) {
         fprintf(stderr, "failed to perform commit(), %d: %s\n", errno, strerror(errno));
     }
-    out->close();
+    // The zfile builder compresses its last block and writes its index and
+    // its trailer here.
+    if (out->close() != 0) {
+        fprintf(stderr, "failed to finish the commit file, %d: %s\n", errno, strerror(errno));
+        ret = -1;
+    }
     delete zfile_builder;
     if (zfile_args) {
         delete zfile_args;
@@ -218,8 +233,23 @@ int main(int argc, char **argv) {
     };
     fprintf(stderr, "%s\n", digest.c_str());
     delete upload_builder;
+    // With -z the zfile builder does not own the commit file. With -t the tar
+    // file closes it when it is deleted, and the forwarding file sees the
+    // result. Without -t only a destructor closes it, and nothing sees a
+    // failed close.
+    if (compress_zfile && !tar && fout->close() != 0) {
+        fprintf(stderr, "failed to close the commit file, %d: %s\n", errno, strerror(errno));
+        ret = -1;
+    }
     delete fout;
     delete fin;
+    if (io_failed()) {
+        fprintf(stderr, "a read or a write of the commit file failed\n");
+        return -1;
+    }
+    if (ret != 0) {
+        return -1;
+    }
     printf("overlaybd-commit has committed files SUCCESSFULLY\n");
     return ret;
 }
