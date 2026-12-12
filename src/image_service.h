@@ -56,6 +56,7 @@ public:
     ImageService(const char *config_path = nullptr);
     ~ImageService();
     int init();
+    int init(const std::string &workspace_base, bool keep_workspace = false);
     ImageFile *create_image_file(const char *image_config_path, const std::string &dev_id);
     // bool enable_acceleration(GlobalFs *global_fs, ImageConfigNS::P2PConfig conf);
     bool enable_acceleration();
@@ -70,15 +71,31 @@ public:
     ExporterServer *exporter = nullptr;
     ApiServer *api_server = nullptr;
 
+    const std::string &workspace() const { return m_workspace; }
+    const std::string &log_path() const { return m_log_path; }
+
 private:
+    bool cli_mode() const { return !m_workspace.empty(); }
+    int init_impl(const std::string &workspace_base, bool keep_workspace);
     int read_global_config_and_set();
     std::pair<std::string, std::string> reload_auth(const char *remote_path);
     void set_result_file(std::string &filename, std::string &data);
     std::string m_config_path;
+    std::string m_workspace;
+    std::string m_log_path;
+    bool m_keep_workspace = false;
+    int m_workspace_fd = -1;
+    ILogOutput *m_prev_log_output = nullptr;
+    ILogOutput *m_prev_audit_output = nullptr;
+    ILogOutput *m_log_output = nullptr;
+    ILogOutput *m_audit_output = nullptr;
     std::unordered_map<std::string, ImageFile*> m_image_files; // dev_id -> ImageFile*
 };
 
 ImageService *create_image_service(const char *config_path = nullptr);
+ImageService *create_cli_image_service(const char *config_path,
+                                       const std::string &workspace_base,
+                                       bool keep_workspace = false);
 
 int load_cred_from_file(const std::string path, const std::string &remote_path,
                         std::string &username, std::string &password);

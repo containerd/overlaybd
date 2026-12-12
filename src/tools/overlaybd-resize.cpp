@@ -54,8 +54,8 @@ static uint64_t parse_size_gb(const std::string &s) {
 }
 
 int main(int argc, char **argv) {
-    std::string config_path, size_str, service_config_path;
-    bool verbose = false;
+    std::string config_path, size_str, service_config_path, work_dir;
+    bool isolated_workspace = false, keep_tmp = false, verbose = false;
 
     CLI::App app{"overlaybd-resize: resize ext4 filesystem on overlaybd image in userspace"};
     app.add_option("--config", config_path,
@@ -70,6 +70,16 @@ int main(int argc, char **argv) {
                    "overlaybd service config")
         ->type_name("FILEPATH")
         ->default_val("/etc/overlaybd/overlaybd.json");
+    app.add_flag("--isolated-workspace", isolated_workspace,
+                 "use a private workspace for the cache, log and result file")
+        ->default_val(false);
+    app.add_option("--work-dir", work_dir,
+                   "base directory of the workspace, used with --isolated-workspace")
+        ->type_name("DIR")
+        ->default_val("/opt/overlaybd");
+    app.add_flag("--keep-tmp", keep_tmp,
+                 "keep the workspace (cache, log, result) after exit")
+        ->default_val(false);
     app.add_flag("--verbose", verbose, "output debug info")->default_val(false);
     CLI11_PARSE(app, argc, argv);
 
@@ -80,6 +90,7 @@ int main(int argc, char **argv) {
     }
 
     set_log_output_level(verbose ? 0 : 1);
+
     if (photon::init(photon_event_engine_from_config(service_config_path),
                      photon::INIT_IO_DEFAULT) != 0) {
         fprintf(stderr, "failed to initialize photon\n");
@@ -87,17 +98,34 @@ int main(int argc, char **argv) {
     }
     DEFER({ photon::fini(); });
 
-    ImageService *imgservice = create_image_service(service_config_path.c_str());
+    ImageService *imgservice = isolated_workspace
+        ? create_cli_image_service(service_config_path.c_str(), work_dir, keep_tmp)
+        : create_image_service(service_config_path.c_str());
     if (!imgservice) {
         fprintf(stderr, "failed to create image service\n");
+        if (isolated_workspace)
+            fprintf(stderr,
+                    "hint: check the workspace base (--work-dir), or rerun with --keep-tmp to keep the log\n");
         return 1;
     }
     DEFER({ delete imgservice; });
 
+    if (isolated_workspace) {
+        fprintf(stderr, "workspace: %s (log: %s, %s)\n", imgservice->workspace().c_str(),
+                imgservice->log_path().c_str(), keep_tmp ? "kept" : "removed on exit");
+    }
+
+    auto fail = [&](const char *msg) -> int {
+        fprintf(stderr, "%s\n", msg);
+        if (isolated_workspace && !keep_tmp)
+            fprintf(stderr, "workspace removed; rerun with --keep-tmp to keep %s\n",
+                    imgservice->workspace().c_str());
+        return 1;
+    };
+
     auto imgfile = (ImageFile *)imgservice->create_image_file(config_path.c_str(), "");
     if (!imgfile) {
-        fprintf(stderr, "failed to open overlaybd image\n");
-        return 1;
+        return fail("failed to open overlaybd image");
     }
     DEFER({ delete imgfile; });
 
@@ -106,8 +134,7 @@ int main(int argc, char **argv) {
 
     int ret = imgfile->resize(target_size, true);
     if (ret != 0) {
-        fprintf(stderr, "resize failed\n");
-        return 1;
+        return fail("resize failed");
     }
 
     gettimeofday(&t_end, NULL);

@@ -965,7 +965,9 @@ int ImageFile::init_image_file() {
     bool record_no_download = false;
     bool has_error = false;
     auto lowers = conf.lowers(); // layer0 ... layerN-1
-    auto concurrency = image_service.global_conf.prefetchConfig().concurrency();
+    auto prefetch_conf = image_service.global_conf.prefetchConfig();
+    auto concurrency = prefetch_conf.concurrency();
+    bool prefetch_enabled = prefetch_conf.enable();
 
     if (conf.accelerationLayer() && !conf.recordTracePath().empty()) {
         LOG_ERROR("Cannot record trace while acceleration layer exists");
@@ -976,12 +978,15 @@ int ImageFile::init_image_file() {
         lowers.pop_back();
         LOG_INFO("Acceleration layer found at `, ignore the last lower", accel_layer);
 
-        std::string trace_file = accel_layer + "/trace";
-        if (Prefetcher::detect_mode(trace_file) == Prefetcher::Mode::Replay) {
-            m_prefetcher = new_prefetcher(trace_file, concurrency);
+        if (prefetch_enabled) {
+            std::string trace_file = accel_layer + "/trace";
+            if (Prefetcher::detect_mode(trace_file) == Prefetcher::Mode::Replay) {
+                m_prefetcher = new_prefetcher(trace_file, concurrency);
+            }
         }
 
-    } else if (!conf.recordTracePath().empty() && (::access(conf.recordTracePath().c_str(), F_OK) == 0)) {
+    } else if (prefetch_enabled && !conf.recordTracePath().empty() &&
+               (::access(conf.recordTracePath().c_str(), F_OK) == 0)) {
         auto mode = Prefetcher::detect_mode(conf.recordTracePath());
         if (mode != Prefetcher::Mode::Record && mode != Prefetcher::Mode::Replay) {
             LOG_ERROR("Prefetch: incorrect mode ` for prefetching", mode);
