@@ -24,6 +24,8 @@ IMemoryIndex -> IMemoryIndex0 -> IComboIndex -> Index0 ( set<SegmentMap> ) -> Co
 */
 #include "lsmt-filetest.h"
 #include "photon/fs/localfs.h"
+#include <photon/fs/aligned-file.h>
+#include <photon/fs/extfs/extfs.h>
 #include <photon/fs/forwardfs.h>
 #include <fcntl.h>
 #include <thread>
@@ -33,6 +35,7 @@ IMemoryIndex -> IMemoryIndex0 -> IComboIndex -> Index0 ( set<SegmentMap> ) -> Co
 #include <sys/types.h>
 #include <unistd.h>
 #include <string.h>
+#include <atomic>
 
 #define USE_PTH true // use pthread
 
@@ -475,6 +478,58 @@ ssize_t file_size(IFileSystem *fs, const char *fn) {
     auto ret = fs->stat(fn, &stat);
     return (ret < 0) ? -1 : stat.st_size;
 }
+
+namespace {
+
+// Checks the hard virtual-size limit of a writable layer: a write ending exactly
+// at the limit is accepted, writes that cross it or start at/after it fail with
+// EINVAL and leave data and index untouched, and (when the layer can grow) the
+// rejected range becomes writable after resize().
+void check_vsize_boundary(IFileSystem *lfs, IFileRW *file, uint64_t limit,
+                          const std::string &data_path, const std::string &index_path,
+                          bool can_grow) {
+    const size_t BLK = ALIGNMENT4K;
+    ALIGNED_MEM4K(buf, ALIGNMENT4K)
+    ALIGNED_MEM4K(rbuf, ALIGNMENT4K)
+
+    memset(buf, 0xa5, BLK);
+    ASSERT_EQ((ssize_t)BLK, file->pwrite(buf, BLK, limit - BLK));
+
+    auto data_size = file_size(lfs, data_path.c_str());
+    auto index_size = index_path.empty() ? -1 : file_size(lfs, index_path.c_str());
+    auto mappings = file->index()->size();
+
+    memset(buf, 0x5a, BLK);
+    auto expect_einval = [&](uint64_t offset, size_t count) {
+        errno = 0;
+        EXPECT_EQ(-1, file->pwrite(buf, count, offset));
+        EXPECT_EQ(EINVAL, errno);
+    };
+    expect_einval(limit - ALIGNMENT, BLK); // crosses the limit
+    expect_einval(limit, ALIGNMENT);       // starts at the limit
+    expect_einval(limit + BLK, ALIGNMENT); // starts beyond the limit
+
+    // a rejected write appends neither data nor index records
+    EXPECT_EQ(data_size, file_size(lfs, data_path.c_str()));
+    if (!index_path.empty())
+        EXPECT_EQ(index_size, file_size(lfs, index_path.c_str()));
+    EXPECT_EQ(mappings, file->index()->size());
+
+    // the accepted write is still intact
+    ASSERT_EQ((ssize_t)BLK, file->pread(rbuf, BLK, limit - BLK));
+    memset(buf, 0xa5, BLK);
+    EXPECT_EQ(0, memcmp(buf, rbuf, BLK));
+
+    if (!can_grow)
+        return;
+    ASSERT_EQ(0, file->resize(limit * 2, false));
+    memset(buf, 0x3c, BLK);
+    ASSERT_EQ((ssize_t)BLK, file->pwrite(buf, BLK, limit));
+    ASSERT_EQ((ssize_t)BLK, file->pread(rbuf, BLK, limit));
+    EXPECT_EQ(0, memcmp(buf, rbuf, BLK));
+}
+
+} // namespace
 
 TEST_F(FileTest, create_open) {
 
@@ -924,7 +979,7 @@ TEST_F(HybridFileTest, close_seal_flush_error_retry) {
     delete sealed;
 }
 
-TEST_F(HybridFileTest, direct_io_alignment_policy) {
+TEST_F(HybridFileTest, data_file_grows_by_written_length) {
     ALIGNED_MEM4K(wbuf, ALIGNMENT4K);
     memset(wbuf, 0x6b, ALIGNMENT4K);
     for (bool direct : {false, true}) {
@@ -933,11 +988,10 @@ TEST_F(HybridFileTest, direct_io_alignment_policy) {
         ASSERT_EQ(0, file->set_data_file_direct_io(direct));
         EXPECT_EQ((ssize_t)ALIGNMENT, file->pwrite(wbuf, ALIGNMENT, 0));
         auto first_size = file_size(lfs, data_name.back().c_str());
-        EXPECT_EQ((ssize_t)(HeaderTrailer::SPACE + (direct ? ALIGNMENT4K : ALIGNMENT)),
-                  first_size);
+        EXPECT_EQ((ssize_t)(HeaderTrailer::SPACE + ALIGNMENT), first_size);
+        // a mapped range is rewritten in place, whatever the direct flag says
         EXPECT_EQ((ssize_t)ALIGNMENT, file->pwrite(wbuf, ALIGNMENT, 0));
-        EXPECT_EQ(first_size + (direct ? ALIGNMENT4K : 0),
-                  file_size(lfs, data_name.back().c_str()));
+        EXPECT_EQ(first_size, file_size(lfs, data_name.back().c_str()));
         delete file;
     }
 }
@@ -959,8 +1013,7 @@ TEST_F(HybridFileTest, legacy_unaligned_rewrite_preserves_neighbor) {
         ASSERT_EQ(0, file->set_data_file_direct_io(direct));
         memset(wbuf, 0x34, ALIGNMENT4K);
         ASSERT_EQ((ssize_t)ALIGNMENT, file->pwrite(wbuf, ALIGNMENT, ALIGNMENT4K));
-        EXPECT_EQ(direct ? (ssize_t)(HeaderTrailer::SPACE + 2 * ALIGNMENT4K) : size,
-                  file_size(lfs, data_name.back().c_str()));
+        EXPECT_EQ(size, file_size(lfs, data_name.back().c_str()));
         delete file;
 
         auto reopened = open_file_rw();
@@ -1048,12 +1101,12 @@ TEST_F(HybridFileTest, restack_switches_data_file_mode) {
     EXPECT_EQ(0, memcmp(wbuf, rbuf, ALIGNMENT4K));
     auto new_data_size = file_size(lfs, new_data_name.c_str());
     EXPECT_EQ((ssize_t)ALIGNMENT, file->pwrite(wbuf, ALIGNMENT, 2 * ALIGNMENT4K));
-    EXPECT_EQ(new_data_size + ALIGNMENT4K, file_size(lfs, new_data_name.c_str()));
+    EXPECT_EQ(new_data_size + ALIGNMENT, file_size(lfs, new_data_name.c_str()));
     delete file;
 }
 
-// Hybrid writers hold no m_rw_mtx, so their data writes overlap, while an append-only
-// layer still serializes them. Every thread writes its own disjoint 4K blocks.
+// Hybrid and append writers share the read lock on m_lsmt_rwlock, so their data
+// writes overlap. Every thread writes its own disjoint 4K blocks.
 TEST_F(HybridFileTest, concurrent_writes) {
     const int NTHREADS = 16;
     const uint32_t BLOCK = 4096 / ALIGNMENT;
@@ -1093,7 +1146,13 @@ TEST_F(HybridFileTest, concurrent_writes) {
         auto max_inflight = fdata->max_inflight;
         delete file;
         if (type == RWType::Append) {
-            EXPECT_EQ(1, max_inflight);
+            // append writers run concurrently; data_size is taken after the first
+            // round, the index file holds the records of both rounds
+            EXPECT_GT(max_inflight, 1);
+            EXPECT_EQ((ssize_t)(HeaderTrailer::SPACE + MAX_IMAGE_SIZE), data_size);
+            EXPECT_EQ((ssize_t)(HeaderTrailer::SPACE +
+                                2 * NTHREADS * NWRITES * sizeof(SegmentMapping)),
+                      file_size(lfs, idx_name.back().c_str()));
             continue;
         }
         EXPECT_GT(max_inflight, 1);
@@ -1120,6 +1179,87 @@ TEST_F(HybridFileTest, concurrent_writes) {
         ASSERT_NE(nullptr, reopened);
         verify(reopened);
         delete reopened;
+    }
+}
+
+// Writers keep appending while a restack seals the current layer. Every write that
+// returned success must stay readable afterwards, no matter which side of the
+// restack it landed on.
+TEST_F(HybridFileTest, restack_keeps_concurrent_writes) {
+    const int NTHREADS = 8;
+    const int NWRITES = 64;
+    const size_t BLOCK = 4096;
+
+    for (auto type : {RWType::Append, RWType::Hybrid}) {
+        // restack needs a backing index, so stack the writable layer on a sealed one
+        auto lower_rw = create_file_rw();
+        ASSERT_NE(nullptr, lower_rw);
+        IFileRO *lower = nullptr;
+        ASSERT_EQ(0, lower_rw->close_seal(&lower));
+        delete lower_rw;
+
+        name_next_layer();
+        auto fdata = new YieldingFile(
+            lfs->open(data_name.back().c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU));
+        auto findex = lfs->open(idx_name.back().c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+        LayerInfo args(fdata, findex);
+        args.rw_type = type;
+        args.virtual_size = vsize;
+        auto writer = ::create_file_rw(args, true);
+        ASSERT_NE(nullptr, writer);
+        auto file = stack_files(writer, lower, true, false);
+        ASSERT_NE(nullptr, file);
+        auto upper = create_file_rw(type);
+        ASSERT_NE(nullptr, upper);
+
+        std::vector<std::atomic<int>> acked((size_t)NTHREADS * NWRITES);
+        for (auto &a : acked)
+            a.store(0);
+        std::atomic<int> errors{0};
+        std::atomic<bool> stop{false};
+        std::vector<photon::join_handle *> threads;
+        for (int t = 0; t < NTHREADS; t++) {
+            threads.push_back(photon::thread_enable_join(photon::thread_create11([&, t] {
+                ALIGNED_MEM4K(buf, BLOCK);
+                int seq = 0;
+                while (!stop.load()) {
+                    for (int j = 0; j < NWRITES; j++) {
+                        uint8_t pat = (uint8_t)(++seq * 37 + t + 1);
+                        memset(buf, pat, BLOCK);
+                        off_t off = ((off_t)j * NTHREADS + t) * BLOCK;
+                        if (file->pwrite(buf, BLOCK, off) != (ssize_t)BLOCK) {
+                            errors++;
+                            return;
+                        }
+                        acked[(size_t)j * NTHREADS + t].store(pat);
+                        photon::thread_yield();
+                    }
+                }
+            })));
+        }
+
+        // let the writers enter the write path before the seal starts
+        for (int i = 0; i < 8; i++)
+            photon::thread_yield();
+        int restack_ret = file->restack(upper);
+        stop = true;
+        for (auto th : threads)
+            photon::thread_join(th);
+        EXPECT_EQ(0, restack_ret) << rw_type_name(type);
+        EXPECT_EQ(0, errors.load());
+
+        ALIGNED_MEM4K(rbuf, BLOCK);
+        for (int i = 0; i < NTHREADS * NWRITES; i++) {
+            int want = acked[i].load();
+            if (want == 0)
+                continue;
+            ASSERT_EQ((ssize_t)BLOCK, file->pread(rbuf, BLOCK, (off_t)i * BLOCK))
+                << rw_type_name(type) << " block " << i;
+            for (size_t k = 0; k < BLOCK; k++)
+                ASSERT_EQ((char)want, rbuf[k])
+                    << rw_type_name(type) << " block " << i << " byte " << k;
+        }
+        delete file;
     }
 }
 
@@ -2003,6 +2143,32 @@ TEST_F(WarpFileTest, large_lba) {
     fcheck = nullptr;
 }
 
+TEST_F(WarpFileTest, write_at_virtual_size_limit) {
+    const uint64_t LIMIT = 64 * ALIGNMENT4K;
+    name_next_layer();
+    auto fmeta = lfs->open(data_name.back().c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+    auto findex = lfs->open(idx_name.back().c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+    fcheck = lfs->open("warp_vsize_target.lsmt", O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+    ASSERT_NE(nullptr, fmeta);
+    ASSERT_NE(nullptr, findex);
+    ASSERT_NE(nullptr, fcheck);
+
+    WarpFileArgs args(findex, fmeta, fcheck);
+    args.virtual_size = LIMIT;
+    auto file = ::create_warpfile(args, false);
+    ASSERT_NE(nullptr, file);
+
+    // the fs meta file carries no layer header, so resize() does not apply here
+    check_vsize_boundary(lfs, file, LIMIT, data_name.back(), idx_name.back(), false);
+
+    delete file;
+    delete fmeta;
+    delete findex;
+    delete fcheck;
+    fcheck = nullptr;
+    lfs->unlink("warp_vsize_target.lsmt");
+}
+
 TEST_F(WarpFileTest, multi_layer) {
     CleanUp();
     log_output_level = FLAGS_log_level;
@@ -2079,6 +2245,197 @@ TEST_F(WarpFileTest, commit_with_uuid) {
     LOG_INFO("uuid after commit is `", uu);
     EXPECT_FALSE(uu_commit.is_null());
     EXPECT_EQ(uu, uu_commit);
+}
+
+TEST_F(FileTest2, resize_with_filesystem) {
+#ifndef PHOTON_ENABLE_RESIZE
+    GTEST_SKIP() << "built without filesystem resize support";
+#endif
+    auto rw = create_file_rw();
+    ASSERT_NE(rw, nullptr);
+
+    auto aligned = photon::fs::new_aligned_file_adaptor(rw, LSMT::ALIGNMENT4K, true, false);
+    ASSERT_NE(aligned, nullptr);
+    ASSERT_EQ(0, photon::fs::make_extfs(aligned));
+    delete aligned;
+
+    auto expect_ext4_size = [&](uint64_t expected_size) {
+        uint8_t sb[1024];
+        ASSERT_EQ((ssize_t)sizeof(sb), rw->pread(sb, sizeof(sb), 1024));
+        uint32_t blocks_lo = 0, log_block_size = 0;
+        memcpy(&blocks_lo, sb + 0x4, sizeof(blocks_lo));
+        memcpy(&log_block_size, sb + 0x18, sizeof(log_block_size));
+        EXPECT_EQ(expected_size, (uint64_t)blocks_lo * (1024ULL << log_block_size));
+    };
+
+    struct stat st;
+    ASSERT_EQ(0, rw->fstat(&st));
+    ASSERT_EQ((off_t)vsize, st.st_size);
+    expect_ext4_size(vsize);
+
+    const uint64_t target = vsize * 2;
+    ASSERT_EQ(0, rw->resize(target, true));
+    ASSERT_EQ(0, rw->fstat(&st));
+    ASSERT_EQ((off_t)target, st.st_size);
+    expect_ext4_size(target);
+
+    ASSERT_EQ(0, rw->resize(vsize, true));
+    ASSERT_EQ(0, rw->fstat(&st));
+    ASSERT_EQ((off_t)vsize, st.st_size);
+    expect_ext4_size(vsize);
+
+    delete rw;
+}
+
+TEST_F(FileTest2, write_at_virtual_size_limit) {
+    const uint64_t LIMIT = 64 * ALIGNMENT4K;
+    vsize = LIMIT;
+
+    for (auto type : {RWType::Append, RWType::Hybrid, RWType::Sparse}) {
+        auto file = create_file_rw(type);
+        ASSERT_NE(nullptr, file) << "rw_type: " << rw_type_name(type);
+        check_vsize_boundary(lfs, file, LIMIT, data_name.back(),
+                             type == RWType::Sparse ? std::string() : idx_name.back(), true);
+        delete file;
+    }
+}
+
+namespace {
+
+// Holds a data-file write at the given offset until the test releases it, so a
+// resize issued meanwhile can be observed waiting for the write to finish.
+class GatedFile : public photon::fs::ForwardFile_Ownership {
+public:
+    photon::semaphore entered{0};
+    photon::semaphore release{0};
+    std::atomic<bool> armed{false};
+    off_t target_offset = -1;
+
+    explicit GatedFile(IFile *file) : ForwardFile_Ownership(file, true) {
+    }
+
+    ssize_t pwrite(const void *buf, size_t count, off_t offset) override {
+        if (armed.load() && offset == target_offset) {
+            entered.signal(1);
+            release.wait(1);
+        }
+        return m_file->pwrite(buf, count, offset);
+    }
+};
+
+} // namespace
+
+TEST_F(FileTest2, resize_waits_for_inflight_write) {
+    const uint64_t LIMIT = 64 * ALIGNMENT4K;
+    const size_t BLK = ALIGNMENT4K;
+    vsize = LIMIT;
+
+    for (auto type : {RWType::Append, RWType::Hybrid}) {
+        name_next_layer();
+        auto fdata = new GatedFile(
+            lfs->open(data_name.back().c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU));
+        auto findex = lfs->open(idx_name.back().c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+        LayerInfo args(fdata, findex);
+        args.rw_type = type;
+        args.virtual_size = LIMIT;
+        auto file = ::create_file_rw(args, true);
+        ASSERT_NE(nullptr, file) << "rw_type: " << rw_type_name(type);
+
+        ALIGNED_MEM4K(buf, ALIGNMENT4K)
+        ALIGNED_MEM4K(rbuf, ALIGNMENT4K)
+        memset(buf, 0x5a, BLK);
+
+        // the append stops inside the data file while holding the layer read lock
+        fdata->target_offset = (off_t)HeaderTrailer::SPACE;
+        fdata->armed = true;
+        std::atomic<ssize_t> write_ret{-1};
+        auto writer = photon::thread_enable_join(photon::thread_create11([&] {
+            write_ret = file->pwrite(buf, BLK, 0);
+        }));
+
+        int entered = fdata->entered.wait(1, photon::Timeout(5 * 1000 * 1000));
+        if (entered != 0) {
+            fdata->armed = false;
+            fdata->release.signal(1);
+            photon::thread_join(writer);
+            ASSERT_EQ(0, entered) << "the append never reached the gated write";
+        }
+
+        // a resize issued now has to wait for the write to leave the layer lock
+        std::atomic<int> resize_ret{-1};
+        auto resizer = photon::thread_enable_join(photon::thread_create11([&] {
+            resize_ret = file->resize(LIMIT * 2, false);
+        }));
+        for (int i = 0; i < 100 && resize_ret.load() == -1; i++)
+            photon::thread_usleep(1000);
+        EXPECT_EQ(-1, resize_ret.load()) << "resize completed with a write in flight";
+
+        fdata->armed = false;
+        fdata->release.signal(1);
+        photon::thread_join(writer);
+        photon::thread_join(resizer);
+
+        EXPECT_EQ((ssize_t)BLK, write_ret.load());
+        EXPECT_EQ(0, resize_ret.load());
+
+        // the range rejected by the old limit is writable under the new one
+        memset(buf, 0x3c, BLK);
+        EXPECT_EQ((ssize_t)BLK, file->pwrite(buf, BLK, LIMIT));
+        EXPECT_EQ((ssize_t)BLK, file->pread(rbuf, BLK, LIMIT));
+        EXPECT_EQ(0, memcmp(buf, rbuf, BLK));
+
+        delete file;
+    }
+}
+
+TEST_F(FileTest2, reject_io_after_close_seal) {
+    auto file = create_file_rw();
+    ASSERT_NE(file, nullptr);
+
+    char buf[4096] = {};
+    ASSERT_EQ((ssize_t)sizeof(buf), file->pwrite(buf, sizeof(buf), 0));
+    ASSERT_EQ(0, file->close_seal());
+
+    errno = 0;
+    EXPECT_EQ(-1, file->pwrite(buf, sizeof(buf), 0));
+    EXPECT_EQ(EBADF, errno);
+
+    errno = 0;
+    EXPECT_EQ(-1, file->pread(buf, sizeof(buf), 0));
+    EXPECT_EQ(EBADF, errno);
+
+    delete file;
+}
+
+TEST_F(FileTest2, append_only_mode) {
+    auto file = create_file_rw();
+    ASSERT_NE(file, nullptr);
+    ASSERT_EQ(0, file->set_append_only(true));
+
+    ALIGNED_MEM4K(buf, LSMT::ALIGNMENT4K);
+    memset(buf, 0x5a, LSMT::ALIGNMENT4K);
+    ASSERT_EQ((ssize_t)LSMT::ALIGNMENT4K, file->pwrite(buf, LSMT::ALIGNMENT4K, 0));
+    memset(buf, 0xa5, LSMT::ALIGNMENT4K);
+    ASSERT_EQ((ssize_t)LSMT::ALIGNMENT4K,
+              file->pwrite(buf, LSMT::ALIGNMENT4K, LSMT::ALIGNMENT4K));
+
+    ALIGNED_MEM4K(rbuf, LSMT::ALIGNMENT4K);
+    ASSERT_EQ((ssize_t)LSMT::ALIGNMENT4K, file->pread(rbuf, LSMT::ALIGNMENT4K, 0));
+    EXPECT_EQ(0x5a, (uint8_t)rbuf[0]);
+    ASSERT_EQ((ssize_t)LSMT::ALIGNMENT4K,
+              file->pread(rbuf, LSMT::ALIGNMENT4K, LSMT::ALIGNMENT4K));
+    EXPECT_EQ(0xa5, (uint8_t)rbuf[0]);
+
+    delete file;
+}
+
+TEST_F(HybridFileTest, append_only_rejected) {
+    auto file = create_file_rw(RWType::Hybrid);
+    ASSERT_NE(file, nullptr);
+    errno = 0;
+    EXPECT_EQ(-1, file->set_append_only(true));
+    EXPECT_EQ(EINVAL, errno);
+    delete file;
 }
 
 int main(int argc, char **argv) {
