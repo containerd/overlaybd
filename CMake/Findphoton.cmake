@@ -6,7 +6,6 @@ set(PHOTON_ENABLE_URING ON CACHE BOOL "Build Photon io_uring support" FORCE)
 
 if(NOT ORIGIN_EXT2FS)
   set(PHOTON_ENABLE_RESIZE ON CACHE BOOL "Build Photon extfs resize support" FORCE)
-  add_definitions(-DPHOTON_ENABLE_RESIZE)
 else()
   set(PHOTON_ENABLE_RESIZE OFF CACHE BOOL "Build Photon extfs resize support" FORCE)
 endif()
@@ -14,7 +13,7 @@ endif()
 FetchContent_Declare(
   photon
   GIT_REPOSITORY https://github.com/alibaba/PhotonLibOS.git
-  GIT_TAG v0.9.6
+  GIT_TAG 35060ef95c3c61ed0fd5e4b6c03b9ebadba1c145
 )
 
 if(BUILD_TESTING)
