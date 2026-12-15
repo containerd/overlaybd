@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
     CLI::App app{"this is overlaybd-merge, merge multiple overlaybd layers into a single."};
 
     app.add_flag("--verbose", verbose, "output debug info")->default_val(false);
-    app.add_option("--service_config_path", config_path, "overlaybd image service config path")->type_name("FILEPATH")->check(CLI::ExistingFile)->default_val("/etc/overlaybd/overlaybd.json");
+    app.add_option("--service_config_path", config_path, "overlaybd image service config path")->type_name("FILEPATH")->default_val("/etc/overlaybd/overlaybd.json")->check(CLI::ExistingFile);
     app.add_flag("--compress", zfile, "do zfile compression for the output layer")->run_callback_for_default()->default_val(true);
     app.add_flag("-t", tar, "wrapper with tar")->default_val(false);
 

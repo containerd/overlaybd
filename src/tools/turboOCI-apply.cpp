@@ -72,8 +72,8 @@ int main(int argc, char **argv) {
     app.add_flag("--verbose", verbose, "output debug info")->default_val(false);
     app.add_option("--service_config_path", config_path, "overlaybd image service config path")
         ->type_name("FILEPATH")
-        ->check(CLI::ExistingFile)
-        ->default_val("/etc/overlaybd/overlaybd.json");
+        ->default_val("/etc/overlaybd/overlaybd.json")
+        ->check(CLI::ExistingFile);
     app.add_option("--gz_index_path", gz_index_path,
                    "build gzip index if layer is gzip, only used with turboOCI")
         ->type_name("FILEPATH")
