@@ -60,7 +60,7 @@ struct SegmentMapping : public Segment { // 64 + 55 + 9 == 128
     uint8_t tag;
     const static uint64_t MAX_MOFFSET = (1UL << 55) - 1;
 
-    SegmentMapping() {
+    SegmentMapping() : Segment{0, 0}, moffset(0), zeroed(0), tag(0) {
     }
     SegmentMapping(uint64_t loffset, uint32_t length, uint64_t moffset, uint8_t tag = 0)
         : Segment{loffset, length}, moffset(moffset), zeroed(0), tag(tag) {
