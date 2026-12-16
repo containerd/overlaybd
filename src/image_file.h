@@ -15,6 +15,7 @@
 */
 #pragma once
 
+#include <atomic>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -44,8 +45,10 @@ struct UpperCreateOpts;
 
 class ImageFile : public photon::fs::ForwardFile {
 public:
-    ImageFile(ImageConfigNS::ImageConfig &_conf, ImageService &is, const std::string &dev_id, const char *_config_path)
-        : ForwardFile(nullptr), image_service(is), m_lower_file(nullptr), config_path(_config_path) {
+    ImageFile(ImageConfigNS::ImageConfig &_conf, ImageService &is, const std::string &dev_id,
+              const char *_config_path, photon::fs::IFileSystem *remote_fs = nullptr)
+        : ForwardFile(nullptr), config_path(_config_path), image_service(is),
+          m_remote_fs(remote_fs ? remote_fs : is.global_fs.remote_fs), m_lower_file(nullptr) {
         conf.CopyFrom(_conf, conf.GetAllocator());
         m_exception = "";
         if(image_service.register_image_file(dev_id, this) != 0) { // register itself
@@ -53,8 +56,9 @@ public:
             return;
         }
         m_dev_id = dev_id;
-        m_status = init_image_file();
-        if (m_status == 1) {
+        int init_ret = init_image_file();
+        m_status.store(init_ret, std::memory_order_release);
+        if (init_ret == 1) {
             struct stat st;
             fstat(&st);
             LOG_INFO("new imageFile, bs: `, size: `", block_size, size);
@@ -62,7 +66,7 @@ public:
     }
 
     ~ImageFile() {
-        m_status = -1;
+        m_status.store(-1, std::memory_order_release);
         image_service.unregister_image_file(m_dev_id); // unregister itself
         if (dl_thread_jh != nullptr)
             photon::thread_join(dl_thread_jh);
@@ -128,7 +132,7 @@ public:
     int open_lower_layer(IFile *&file, ImageConfigNS::LayerConfig &layer, int index);
 
     std::string m_exception;
-    int m_status = 0; // 0: not started, 1: running, -1 exit
+    std::atomic<int> m_status{0}; // 0: not started, 1: running, -1 exit
 
     size_t size;
     uint64_t num_lbas;
@@ -156,6 +160,7 @@ private:
     std::list<BKDL::BkDownload *> dl_list;
     photon::join_handle *dl_thread_jh = nullptr;
     ImageService &image_service;
+    photon::fs::IFileSystem *m_remote_fs = nullptr;
     photon::fs::IFile *m_lower_file = nullptr;
     photon::fs::IFile *m_upper_file = nullptr;
     std::string m_dev_id = "";
