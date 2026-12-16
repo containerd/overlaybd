@@ -13,7 +13,7 @@ if (NOT (CMAKE_SYSTEM_PROCESSOR STREQUAL x86_64) AND NOT (CMAKE_SYSTEM_PROCESSOR
     message(FATAL_ERROR "Unknown CPU architecture ${CMAKE_SYSTEM_PROCESSOR}")
 endif ()
 
-option(OBD_VER "Overlaybd version" "overlaybd/0.0.0-undefined")
+set(OBD_VER "overlaybd/0.0.0-undefined" CACHE STRING "Overlaybd version")
 
 set(LIBRARY_OUTPUT_PATH "${CMAKE_SOURCE_DIR}/build/output")
 set(EXECUTABLE_OUTPUT_PATH "${CMAKE_SOURCE_DIR}/build/output")

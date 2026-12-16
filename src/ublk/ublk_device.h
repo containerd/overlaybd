@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <string>
 #include <thread>
+#include <vector>
 
 // pidfiles (<dev_id>.pid, created by libublksrv) live here; `del` and `list`
 // discover overlaybd-ublk daemons through this directory only.
@@ -44,6 +45,32 @@ struct UblkDeviceOpts {
     std::string instance_id;
     int dev_id = -1;                 // -1: let the kernel allocate
     int queue_depth = 128;
+    bool enable_recovery = false;    // set UBLK_F_USER_RECOVERY | REISSUE
+    uint64_t ublksrv_flags = 0;      // persisted owner tag (upper 48 bits only)
+};
+
+enum class UblkRecoverResult {
+    OK = 0,
+    NotFound,       // kernel has no such dev_id (-ENODEV)
+    Conflict,       // foreign owner tag, live owner, or unsupported queue count
+    Mismatch,       // reopened image geometry or RO/RW attrs differ from kernel
+    Unrecoverable,  // device is already DEAD
+    Failed,         // failed before START_USER_RECOVERY (device left untouched)
+    FatalPostStart, // failed after START_USER_RECOVERY (caller must async-delete)
+};
+
+struct UblkRecoverOpts {
+    int dev_id = -1;
+    std::string image_config_path;
+    std::string expected_config_sha256; // optional; verified before START_USER_RECOVERY
+    // Optional alternate digest accepted when recovering right after a live
+    // snapshot renamed the config before post-commit state refresh completed.
+    std::string expected_pending_config_sha256;
+    std::string *recovered_config_sha256 = nullptr; // optional out: actual config SHA-256
+    std::string cache_dir;              // RW lock base directory
+    uint64_t expected_owner_flags = 0;
+    int timeout_sec = 60;
+    bool require_readonly = false;      // reject writable images before START_RECOVERY
 };
 
 // Check /dev/ublk-control and report a clear error if unusable.
@@ -78,12 +105,27 @@ int ublk_daemon_setup_cache(const std::string &cache_base,
 struct UblkKernelDevInfo {
     int dev_id = -1;
     int owner_pid = -1;    // the serving process as the KERNEL sees it
-    uint16_t state = 0;    // UBLK_S_DEV_DEAD/LIVE/...
+    uint16_t state = 0;    // UBLK_S_DEV_DEAD/LIVE/QUIESCED/FAIL_IO
     uint64_t flags = 0;
+    uint64_t ublksrv_flags = 0;
 };
 int ublk_kernel_get_dev_info(int dev_id, UblkKernelDevInfo &info); // -ENODEV: gone
 int ublk_kernel_stop_dev(int dev_id);
 int ublk_kernel_del_dev(int dev_id);
+// Kernel feature probes (cached per process via UBLK_U_CMD_GET_FEATURES).
+bool ublk_kernel_supports_user_recovery();
+bool ublk_kernel_supports_quiesce();
+// Scan /dev/ublkc* and return sorted kernel ublk device IDs.
+std::vector<int> ublk_kernel_scan_dev_ids();
+// Non-blocking teardown for unrecoverable or orphaned devices. Tries
+// UBLK_U_CMD_DEL_DEV_ASYNC first; on kernels lacking it (e.g. Linux 6.6),
+// sends STOP_DEV immediately so openers receive EIO, then runs blocking
+// DEL_DEV on a detached background thread.
+void ublk_kernel_async_delete_dev(int dev_id);
+// Bounded-wait teardown for explicit destructive shutdown: tries
+// UBLK_U_CMD_DEL_DEV_ASYNC first, otherwise sends STOP_DEV and waits briefly
+// for DEL_DEV to finish before process exit (detaching only if still held).
+void ublk_kernel_delete_dev_bounded(int dev_id);
 
 class ImageService;
 class ImageFile;
@@ -125,9 +167,20 @@ public:
     // the kernel). wait() blocks until the queue exits and releases the
     // queue/dev resources; teardown() deletes the ublk device and the image.
     int start(const UblkDeviceOpts &opts);
+    // Reattach to an existing QUIESCED ublk device created with
+    // UBLK_F_USER_RECOVERY. Performs all fallible checks (info, params, image
+    // open, geometry/RO match) before START_USER_RECOVERY so Linux 6.6 never
+    // sees a second START_USER_RECOVERY on the same device.
+    UblkRecoverResult recover(const UblkRecoverOpts &opts, std::string &err);
     void wait();
     void stop(); // request stop; safe from a photon signal coroutine
     void teardown();
+
+    // Graceful detach without STOP_DEV or DEL_DEV (for UBLK_F_USER_RECOVERY
+    // restarts). Split into begin/finish so the daemon can quiesce all active
+    // devices concurrently before joining their queue threads.
+    void detach_begin();
+    void detach_finish();
 
     // Online grow: image layer (ImageFile::resize, optionally ext4)
     // + kernel layer (UBLK_U_CMD_UPDATE_SIZE). Writable images only; the
@@ -156,6 +209,9 @@ public:
 
     int dev_id() const {
         return dev_id_;
+    }
+    int queue_depth() const {
+        return queue_depth_;
     }
     bool writable() const;
     uint64_t image_size() const; // needed by the init_tgt callback
@@ -187,11 +243,17 @@ private:
     int swap_efd_ = -1;
     struct ublksrv_ctrl_dev *ctrl_dev_ = nullptr;
     const struct ublksrv_dev *dev_ = nullptr;
+    const struct ublksrv_queue *detached_q_ = nullptr;
     std::thread queue_thread_;
     std::atomic<bool> queue_exited_{false};
-    bool stop_requested_ = false; // stop() was called (signal/daemon del)
-    unsigned ring_flags_ = 0; // queue io_uring flags, probed in start()
-    int cache_lock_fd_ = -1; // held for the device's lifetime
+    std::atomic<bool> detach_requested_{false};
+    std::atomic<bool> quiesce_detaching_{false};
+    bool stop_requested_ = false;     // stop() was called (signal/daemon del)
+    bool recovery_enabled_ = false;   // created/recovered with USER_RECOVERY
+    bool quiesce_enabled_ = false;    // device supports UBLK_F_QUIESCE (6.15+)
+    bool suppress_part_scan_ = false; // drop CAP_SYS_ADMIN on queue thread
+    unsigned ring_flags_ = 0;         // queue io_uring flags, probed in start()
+    int cache_lock_fd_ = -1;          // held for the device's lifetime
     // human-readable reason of a failed bring-up; relayed to the add
     // command's console through the ready pipe (daemonized childs lose
     // stderr, and alog is not yet redirected during early setup)
@@ -200,6 +262,7 @@ private:
     // (create_image_file re-parses it for the global download defaults)
     std::string patched_config_path_;
     int dev_id_ = -1;
+    int queue_depth_ = 128;
     bool owns_service_ = true;
     bool torn_down_ = false;
 };

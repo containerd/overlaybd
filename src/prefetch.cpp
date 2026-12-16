@@ -13,8 +13,10 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
+#include <atomic>
 #include <cerrno>
 #include <memory>
+#include <mutex>
 #include <limits>
 #include <string>
 #include <vector>
@@ -99,19 +101,22 @@ public:
 
     virtual ~PrefetcherImpl() {
         if (m_mode == Mode::Record) {
-            m_record_stopped = true;
-            if (m_detect_thread_interruptible) {
+            m_record_stopped.store(true, std::memory_order_release);
+            if (m_detect_thread_interruptible.load(std::memory_order_acquire)) {
                 photon::thread_shutdown((photon::thread *)m_detect_thread);
             }
             photon::thread_join(m_detect_thread);
             dump();
 
         } else if (m_mode == Mode::Replay) {
-            m_replay_stopped = true;
+            m_replay_stopped.store(true, std::memory_order_release);
             if (m_replay_thread) {
-                for (auto th : m_replay_threads) {
-                    if (th) {
-                        photon::thread_shutdown((photon::thread *)th);
+                {
+                    std::lock_guard<std::mutex> lock(m_replay_mtx);
+                    for (auto th : m_replay_threads) {
+                        if (th) {
+                            photon::thread_shutdown((photon::thread *)th);
+                        }
                     }
                 }
                 photon::thread_join(m_replay_thread);
@@ -129,7 +134,7 @@ public:
     }
 
     virtual int record(TraceOp op, uint32_t layer_index, size_t count, off_t offset) override {
-        if (m_record_stopped) {
+        if (m_record_stopped.load(std::memory_order_acquire)) {
             return 0;
         }
         TraceFormat trace = {op, layer_index, count, offset};
@@ -149,11 +154,21 @@ public:
         for (int i = 0; i < m_concurrency; ++i) {
             auto th = photon::thread_create11(&PrefetcherImpl::replay_worker_thread, this);
             auto join_handle = photon::thread_enable_join(th);
+            std::lock_guard<std::mutex> lock(m_replay_mtx);
             m_replay_threads.push_back(join_handle);
         }
-        for (auto &th : m_replay_threads) {
-            photon::thread_join(th);
-            th = nullptr;
+        for (size_t i = 0; ; ++i) {
+            photon::join_handle *th = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(m_replay_mtx);
+                if (i >= m_replay_threads.size())
+                    break;
+                th = m_replay_threads[i];
+                m_replay_threads[i] = nullptr;
+            }
+            if (th) {
+                photon::thread_join(th);
+            }
         }
         struct timeval end;
         gettimeofday(&end, NULL);
@@ -177,7 +192,7 @@ public:
         auto buf = new char[MAX_IO_SIZE];
         DEFER(delete []buf);
         map<uint32_t, off_t> layer_sizes;
-        while (!m_replay_queue.empty() && !m_replay_stopped) {
+        while (!m_replay_queue.empty() && !m_replay_stopped.load(std::memory_order_acquire)) {
             auto trace = m_replay_queue.front();
             m_replay_queue.pop();
             if (!valid_trace(trace)) {
@@ -250,15 +265,16 @@ public:
     vector<TraceFormat> m_record_array;
     queue<TraceFormat> m_replay_queue;
     map<uint32_t, IFile *> m_src_files;
+    std::mutex m_replay_mtx;
     vector<photon::join_handle *> m_replay_threads;
     photon::join_handle *m_replay_thread = nullptr;
     photon::join_handle *m_detect_thread = nullptr;
-    bool m_detect_thread_interruptible = false;
+    std::atomic<bool> m_detect_thread_interruptible{false};
     string m_lock_file_path;
     string m_ok_file_path;
     IFile *m_trace_file = nullptr;
-    bool m_replay_stopped = false;
-    bool m_record_stopped = false;
+    std::atomic<bool> m_replay_stopped{false};
+    std::atomic<bool> m_record_stopped{false};
     bool m_buffer_released = false;
     int m_concurrency;
 
@@ -365,15 +381,15 @@ public:
     }
 
     int detect_lock() {
-        while (!m_record_stopped) {
-            m_detect_thread_interruptible = true;
+        while (!m_record_stopped.load(std::memory_order_acquire)) {
+            m_detect_thread_interruptible.store(true, std::memory_order_release);
             int ret = photon::thread_sleep(1);
-            m_detect_thread_interruptible = false;
+            m_detect_thread_interruptible.store(false, std::memory_order_release);
             if (ret != 0) {
                 break;
             }
             if (access(m_lock_file_path.c_str(), F_OK) != 0) {
-                m_record_stopped = true;
+                m_record_stopped.store(true, std::memory_order_release);
                 dump();
                 break;
             }
@@ -401,7 +417,7 @@ public:
         // We have to stop replay thread within ~DynamicPrefetcher(). If we delay it
         // to parent class's destructor, something like PrefetcherImpl->generate_trace()
         // will cause crash.
-        m_replay_stopped = true;
+        m_replay_stopped.store(true, std::memory_order_release);
         if (m_replay_thread) {
             photon::thread_join(m_replay_thread);
             m_replay_thread = nullptr;
@@ -489,7 +505,7 @@ public:
         }
         uint64_t count = ((size+ LSMT::ALIGNMENT - 1) / LSMT::ALIGNMENT) * LSMT::ALIGNMENT;
         for (uint32_t i = 0; i < fie.fm_mapped_extents; i++) {
-            if (m_replay_stopped) {
+            if (m_replay_stopped.load(std::memory_order_acquire)) {
                 return 0;
             }
             LOG_DEBUG("get segment: ` `", fie.fm_extents[i].fe_physical, fie.fm_extents[i].fe_length);
@@ -538,7 +554,7 @@ public:
         LOG_INFO("get file extents from overlaybd");
         // TODO: parallel get file extents via target_file->fiemap
         for (auto entry : files) {
-            if (m_replay_stopped) {
+            if (m_replay_stopped.load(std::memory_order_acquire)) {
                 return 0;
             }
             vector<string> items;
@@ -548,7 +564,7 @@ public:
                 items.push_back(entry);
             }
             for (auto fn : items) {
-                if (m_replay_stopped) {
+                if (m_replay_stopped.load(std::memory_order_acquire)) {
                     return 0;
                 }
                 if (get_extents(fs, fn)!=0) {
