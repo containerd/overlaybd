@@ -6,7 +6,7 @@ if(NOT ORIGIN_EXT2FS)
     FetchContent_Declare(
         e2fsprogs
         GIT_REPOSITORY https://github.com/data-accelerator/e2fsprogs.git
-        GIT_TAG 404deb95e6b0ed0ceb0148d289977e65bee7f8d0
+        GIT_TAG 65826c200a5e7c3feab318a183ed19b855237339
     )
     FetchContent_GetProperties(e2fsprogs)
 

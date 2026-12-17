@@ -760,6 +760,46 @@ TEST_F(TarTest, untar_keeps_symlink_targets) {
     }
 }
 
+TEST_F(TarTest, untar_preserves_and_resolves_ext4_symlink) {
+    const std::string tarname = "ext4_symlink.tar";
+    const std::string imgname = "ext4_symlink.img";
+    const std::string link_target = "///d//./";
+    filelist.push_back(tarname);
+    filelist.push_back(imgname);
+    {
+        TarBuilder tb(fs, tarname, "");
+        ASSERT_TRUE(tb.ok());
+        tb.add_dir("d");
+        tb.add_file("d/child", "payload");
+        tb.add_symlink("alias", link_target);
+    }
+
+    auto imgfile = fs->open(imgname.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    ASSERT_NE(nullptr, imgfile);
+    DEFER(delete imgfile);
+    ASSERT_EQ(0, imgfile->ftruncate(IMAGE_SIZE));
+    ASSERT_EQ(0, make_extfs(imgfile));
+    auto target = new_extfs(imgfile, false);
+    ASSERT_NE(nullptr, target);
+    DEFER(delete target);
+
+    auto tarf = fs->open(tarname.c_str(), O_RDONLY);
+    ASSERT_NE(nullptr, tarf);
+    DEFER(delete tarf);
+    UnTar tar(tarf, target, 0, 4096);
+    ASSERT_EQ(0, tar.extract_all());
+
+    char buf[64] = {};
+    auto len_with_nul = target->readlink("/alias", buf, sizeof(buf));
+    ASSERT_EQ(static_cast<ssize_t>(link_target.size() + 1), len_with_nul);
+    EXPECT_EQ(link_target, std::string(buf, len_with_nul - 1));
+
+    struct stat direct, via_symlink;
+    ASSERT_EQ(0, target->stat("/d/child", &direct));
+    ASSERT_EQ(0, target->stat("/alias/child", &via_symlink));
+    EXPECT_EQ(direct.st_ino, via_symlink.st_ino);
+}
+
 TEST(CleanNameTest, clean_name) {
     char name[256] = {0};
     char *cname;
@@ -843,8 +883,5 @@ int main(int argc, char **argv) {
     photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_DEFAULT);
     set_log_output_level(1);
 
-    auto ret = RUN_ALL_TESTS();
-    (void)ret;
-
-    return 0;
+    return RUN_ALL_TESTS();
 }
