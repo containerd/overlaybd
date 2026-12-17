@@ -30,6 +30,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <memory>
 #include <string>
 #include <stdio.h>
@@ -45,14 +46,37 @@
 using namespace std;
 using namespace photon::fs;
 
-int dump_tar_headers(IFile *src_file, const string &out) {
+namespace {
 
-    auto dst_file = open_file(out.c_str(), O_TRUNC | O_CREAT | O_RDWR, 0644);
-    if (dst_file == nullptr) {
-        LOG_ERRNO_RETURN(0, -1, "create dst file failed.");
+bool same_index_path(const std::string &lhs, const std::string &rhs) {
+    if (lhs.empty() || rhs.empty())
+        return false;
+    std::string clhs, crhs;
+    int lhs_err = 0, rhs_err = 0;
+    if (!resolve_index_path(lhs, clhs, lhs_err) || !resolve_index_path(rhs, crhs, rhs_err))
+        return false;
+    return clhs == crhs;
+}
+
+
+bool config_uses_gzip_index(ImageConfigNS::ImageConfig &cfg, const std::string &gz_index_path) {
+    if (gz_index_path.empty())
+        return false;
+    auto upper = cfg.upper();
+    if (!upper.target().empty() && same_index_path(upper.gzipIndex(), gz_index_path))
+        return true;
+    for (auto &layer : cfg.lowers()) {
+        if (same_index_path(layer.gzipIndex(), gz_index_path))
+            return true;
     }
-    DEFER({ delete dst_file; });
+    return false;
+}
+
+} // namespace
+
+int dump_tar_headers(IFile *src_file, IFile *dst_file) {
     auto tar = new UnTar(src_file, nullptr, 0, 4096, nullptr, false);
+    DEFER(delete tar);
     auto obj_count = tar->dump_tar_headers(dst_file);
     if (obj_count < 0) {
         return -1;
@@ -99,61 +123,146 @@ int main(int argc, char **argv) {
     if (ZFile::is_zfile(tarf) == 1) {
         tarf = ZFile::zfile_open_ro(tarf, true, true);
     }
-    DEFER(delete tarf);
+    const bool gz_layer = is_gzfile(tarf);
+    bool owns_src_file = false;
+    bool indexed_source = false;
+    bool preindexed = false;
+    DEFER({
+        if (owns_src_file)
+            delete src_file;
+        delete tarf;
+    });
 
-    if (is_gzfile(tarf)) {
-        auto res = create_gz_index(tarf, gz_index_path.c_str(), 1024 * 1024);
-        LOG_INFO("create_gz_index as ` `", gz_index_path, VALUE(res));
-        tarf->lseek(0, 0);
-        src_file = open_gzfile_adaptor(input_path.c_str());
-    } else {
-        src_file = tarf;
-    }
+    auto open_source = [&]() -> int {
+        if (gz_layer) {
+            // Build the gzip index from the same inflate stream that feeds UnTar/LibErofs.
+            // This removes the previous full second pass over the compressed layer.
+            if (tarf->lseek(0, 0) < 0)
+                LOG_ERROR_RETURN(0, -1, "failed to rewind gzip layer");
+            src_file = open_indexed_gzfile_adaptor(tarf, gz_index_path.c_str(), 1024 * 1024);
+            if (src_file == nullptr)
+                LOG_ERRNO_RETURN(0, -1, "failed to open indexed gzip layer");
+            owns_src_file = true;
+            indexed_source = true;
+        } else {
+            src_file = tarf;
+        }
+        return 0;
+    };
+    auto finalize_indexed_source = [&]() -> int {
+        if (!indexed_source)
+            return 0;
+        auto *indexed = dynamic_cast<IIndexedGzFile *>(src_file);
+        return indexed == nullptr ? -1 : indexed->finalize_index();
+    };
     if (export_tar_headers) {
-        return dump_tar_headers(src_file, image_config_path);
+        auto *dst_file = open_localfile_adaptor(image_config_path.c_str(),
+                                                O_TRUNC | O_CREAT | O_RDWR, 0644);
+        if (dst_file == nullptr) {
+            LOG_ERRNO_RETURN(0, -1, "create dst file failed.");
+        }
+        DEFER(delete dst_file);
+        if (open_source() != 0)
+            return -1;
+        auto ret = dump_tar_headers(src_file, dst_file);
+        if (ret < 0 || finalize_indexed_source() != 0)
+            return -1;
+        return 0;
     }
     auto lfs = new_localfs_adaptor();
+    DEFER(delete lfs);
     if (lfs->access(image_config_path.c_str(), 0) != 0) {
         LOG_ERROR_RETURN(0, -1, "can't found overlaybd config: `", image_config_path);
     }
 
-    ImageService *imgservice = nullptr;
-    photon::fs::IFile *imgfile = nullptr;
-    create_overlaybd(config_path, image_config_path, imgservice, imgfile);
+    ImageService *imgservice = create_image_service(config_path.c_str());
+    if (imgservice == nullptr) {
+        fprintf(stderr, "failed to create image service\n");
+        return -1;
+    }
+    DEFER(delete imgservice);
 
-    DEFER({
-        delete imgfile;
-        delete imgservice;
-    });
+    // Inspect image config only when schema-valid; invalid configs fall through to
+    // create_image_file() so resultFile failure reporting is preserved.
+    ImageConfigNS::ImageConfig cfg;
+    const bool cfg_valid = cfg.ParseJSON(image_config_path) && cfg.is_valid();
+
+    // If image config references --gz_index_path (e.g. upper.gzipIndex or a lower
+    // layer's gzipIndex), ImageService::create_image_file() opens it without O_CREAT
+    // during setup, so pre-build and retain the finalized index first. Incomplete
+    // indexes are removed by ~IndexedGzFile() if pre-indexing fails.
+    if (gz_layer && cfg_valid && config_uses_gzip_index(cfg, gz_index_path)) {
+        if (tarf->lseek(0, 0) < 0)
+            LOG_ERROR_RETURN(0, -1, "failed to rewind gzip layer");
+        auto *preindex_file = open_indexed_gzfile_adaptor(tarf, gz_index_path.c_str(), 1024 * 1024);
+        if (preindex_file == nullptr)
+            LOG_ERRNO_RETURN(0, -1, "failed to open indexed gzip layer");
+        auto *finalizer = dynamic_cast<IIndexedGzFile *>(preindex_file);
+        int res = (finalizer == nullptr) ? -1 : finalizer->finalize_index();
+        delete preindex_file;
+        if (res != 0)
+            return -1;
+        preindexed = true;
+        if (tarf->lseek(0, 0) < 0)
+            LOG_ERROR_RETURN(0, -1, "failed to rewind gzip layer");
+        src_file = open_gzfile_adaptor(tarf);
+        if (src_file == nullptr)
+            LOG_ERRNO_RETURN(0, -1, "failed to open gzip layer");
+        owns_src_file = true;
+    }
+
+    photon::fs::IFile *imgfile = imgservice->create_image_file(image_config_path.c_str(), "");
+    if (imgfile == nullptr) {
+        fprintf(stderr, "failed to create image file\n");
+        return -1;
+    }
+    DEFER(delete imgfile);
 
     // for now, buffer_file can't be used with turboOCI
     if (fstype == "erofs") {
-        ImageConfigNS::ImageConfig cfg;
-        if (!cfg.ParseJSON(image_config_path)) {
-            fprintf(stderr, "failed to parse image config\n");
-            exit(-1);
+        if (!cfg_valid) {
+            fprintf(stderr, "failed to parse or validate image config\n");
+            return -1;
         }
+        if (!preindexed && open_source() != 0)
+            return -1;
 
         auto tar = new LibErofs(imgfile, 4096, import_tar_headers);
+        DEFER(delete tar);
         if (tar->extract_tar(src_file, true, cfg.lowers().size() == 0) < 0) {
             fprintf(stderr, "failed to extract\n");
-            exit(-1);
+            return -1;
         }
     } else {
         auto aligned_file = new_aligned_file_adaptor(imgfile, 4096, true, false);
         DEFER(delete aligned_file);
-        auto target = create_ext4fs(aligned_file, mkfs, false);
+        if (mkfs && make_extfs(aligned_file) < 0) {
+            fprintf(stderr, "mkfs failed, %s\n", strerror(errno));
+            return -1;
+        }
+        auto target = new_extfs(aligned_file, false);
+        if (target == nullptr) {
+            fprintf(stderr, "new extfs failed, %s\n", strerror(errno));
+            return -1;
+        }
         DEFER(delete target);
+        if (!preindexed && open_source() != 0)
+            return -1;
 
         photon::fs::IFile *base_file = raw ? nullptr : ((ImageFile *)imgfile)->get_base();
         bool gen_turboOCI = true;
         int option = (import_tar_headers ? TAR_IGNORE_CRC : 0);
         auto tar =
             new UnTar(src_file, target, option, 4096, base_file, gen_turboOCI, import_tar_headers);
+        DEFER(delete tar);
         if (tar->extract_all() < 0) {
             fprintf(stderr, "failed to extract\n");
-            exit(-1);
+            return -1;
         }
+    }
+    if (finalize_indexed_source() != 0) {
+        fprintf(stderr, "failed to finalize gzip index\n");
+        return -1;
     }
     fprintf(stdout, "turboOCI-apply done\n");
     return 0;
