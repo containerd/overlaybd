@@ -58,18 +58,39 @@ bool same_index_path(const std::string &lhs, const std::string &rhs) {
     return clhs == crhs;
 }
 
+int inspect_config_gzip_indexes(ImageConfigNS::ImageConfig &cfg, const std::string &gz_index_path,
+                                bool &needs_prebuild) {
+    struct stat dst;
+    const bool dst_exists = ::stat(gz_index_path.c_str(), &dst) == 0;
+    auto inspect = [&](const std::string &path) -> int {
+        if (path.empty())
+            return 0;
+        if (same_index_path(path, gz_index_path)) {
+            needs_prebuild = true;
+            return 0;
+        }
+        // Atomic rename replaces only one directory entry, leaving hard links stale.
+        struct stat configured;
+        if (dst_exists && ::stat(path.c_str(), &configured) == 0 &&
+            configured.st_dev == dst.st_dev && configured.st_ino == dst.st_ino) {
+            const auto message = "configured gzipIndex '" + path + "' and --gz_index_path '" +
+                                 gz_index_path + "' are hard-link aliases of the same inode; "
+                                                 "pass the same path or a symlink instead";
+            LOG_ERROR("`", message);
+            fprintf(stderr, "%s\n", message.c_str());
+            return -1;
+        }
+        return 0;
+    };
 
-bool config_uses_gzip_index(ImageConfigNS::ImageConfig &cfg, const std::string &gz_index_path) {
-    if (gz_index_path.empty())
-        return false;
     auto upper = cfg.upper();
-    if (!upper.target().empty() && same_index_path(upper.gzipIndex(), gz_index_path))
-        return true;
+    if (!upper.target().empty() && inspect(upper.gzipIndex()) != 0)
+        return -1;
     for (auto &layer : cfg.lowers()) {
-        if (same_index_path(layer.gzipIndex(), gz_index_path))
-            return true;
+        if (inspect(layer.gzipIndex()) != 0)
+            return -1;
     }
-    return false;
+    return 0;
 }
 
 } // namespace
@@ -187,11 +208,15 @@ int main(int argc, char **argv) {
     ImageConfigNS::ImageConfig cfg;
     const bool cfg_valid = cfg.ParseJSON(image_config_path) && cfg.is_valid();
 
+    bool needs_prebuild = false;
+    if (gz_layer && cfg_valid && inspect_config_gzip_indexes(cfg, gz_index_path, needs_prebuild) != 0)
+        return -1;
+
     // If image config references --gz_index_path (e.g. upper.gzipIndex or a lower
     // layer's gzipIndex), ImageService::create_image_file() opens it without O_CREAT
     // during setup, so pre-build and retain the finalized index first. Incomplete
     // indexes are removed by ~IndexedGzFile() if pre-indexing fails.
-    if (gz_layer && cfg_valid && config_uses_gzip_index(cfg, gz_index_path)) {
+    if (needs_prebuild) {
         if (tarf->lseek(0, 0) < 0)
             LOG_ERROR_RETURN(0, -1, "failed to rewind gzip layer");
         auto *preindex_file = open_indexed_gzfile_adaptor(tarf, gz_index_path.c_str(), 1024 * 1024);
