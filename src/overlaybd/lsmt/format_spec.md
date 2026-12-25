@@ -62,12 +62,38 @@ Each entry is a 128-bit struct defined as below:
 | length  |      50        |      14      |   uint32_t   | length of the mapping (in unit of 512-byte sector) |
 | moffset |      64        |      55      |   uint64_t   | mapped block addressing in the blob (in unit of 512-byte sector) |
 | zeroed  |      119       |      1       |     bool     | whether the block is all zero (without actual mapping)  |
-|   tag   |      120       |      8       |   uint8_t    | runtime usage only, should be 0 on-disk |
+|   tag   |      120       |      8       |   uint8_t    | runtime usage only, should be 0 on-disk (except for WarpFile, see later) |
 
 ## trailer
 An updated edition of header, in the same format. Trailer is useful in
 append-only storage during creation of the blob. Use trailer whenever
 possible.
+
+## WarpFile format
+WarpFile (also known as turboOCIv1) is a special case of the read-only layer:
+it allows a layer to offload most of its content to a read-only *target file*
+(e.g. the original tar blob) and to store only file system meta-data within
+the layer itself. This makes the layer blob very small.
+
+The layer blob has exactly the same layout (header, data, index and trailer)
+as described above, with only the following differences:
+
+- The `tag` field of the index entries is meaningful on disk:
+
+| tag | Data location | moffset |
+| :---: | :--- | :--- |
+|  0  | this blob's data section, as usual | offset in this blob (in unit of 512-byte sector) |
+|  1  | the target file | offset in the target file (in unit of 512-byte sector) |
+
+- Ranges stored in the target file occupy no space in the data section of the layer blob.
+- Adjacent entries are merged only if they have the same `tag`.
+- The blob is *not* self-contained: it must be opened together with the target file.
+- The target file can be optionally remote and/or gzipped, and in
+  these cases it must be opened with corresponding processing modules
+  that support remote access and decompression at random offsets.
+
+Note that warfile is not flagged in the header section. So the
+reader / parser has to tell it from the index.
 
 # Overlaybd writable layer formats
 
