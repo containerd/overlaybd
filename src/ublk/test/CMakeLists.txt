@@ -12,6 +12,7 @@ add_executable(ublk_dispatch_test
     ../io_dispatch.cpp
     ../cli.cpp
     ../config_patch.cpp
+    ../state_store.cpp
     ../ublkd_protocol.cpp
 )
 target_include_directories(ublk_dispatch_test PUBLIC

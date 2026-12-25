@@ -22,6 +22,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -153,11 +154,19 @@ public:
     long get_data(const estring &url, off_t offset, size_t count, uint64_t timeout, HTTP_OP &op) {
         Timeout tmo(timeout);
 
+        estring accelerate;
+        bool try_accelerate_probe = false;
+        {
+            std::lock_guard<std::mutex> lock(m_accel_mtx);
+            accelerate = m_accelerate;
+            if (accelerate.size() > 0) {
+                auto failed_probe = m_accelerator_probe_failures.find(url);
+                try_accelerate_probe = (failed_probe == m_accelerator_probe_failures.end());
+            }
+        }
         bool accelerator_probe_failed = false;
-        auto failed_probe = m_accelerator_probe_failures.find(url);
-        if (m_accelerate.size() > 0 &&
-            failed_probe == m_accelerator_probe_failures.end()) {
-            estring canonical_url = estring().appends(m_accelerate, "/", url);
+        if (try_accelerate_probe) {
+            estring canonical_url = estring().appends(accelerate, "/", url);
             op.req.reset(Verb::GET, canonical_url);
             op.req.headers.range(offset, offset + count - 1);
             op.set_enable_proxy(m_client->has_proxy());
@@ -187,8 +196,8 @@ public:
             actual_url = &actual_info->info;
         // use p2p proxy
         estring accelerate_url;
-        if (m_accelerate.size() > 0) {
-            accelerate_url = estring().appends(m_accelerate, "/", *actual_url);
+        if (accelerate.size() > 0) {
+            accelerate_url = estring().appends(accelerate, "/", *actual_url);
             actual_url = &accelerate_url;
             LOG_DEBUG("p2p_url: `", *actual_url);
         }
@@ -205,8 +214,11 @@ public:
         m_client->call(&op);
         ret = op.status_code;
         if (ret == 200 || ret == 206) {
-            if (accelerator_probe_failed)
-                m_accelerator_probe_failures.insert(url);
+            if (accelerator_probe_failed) {
+                std::lock_guard<std::mutex> lock(m_accel_mtx);
+                if (m_accelerate == accelerate)
+                    m_accelerator_probe_failures.insert(url);
+            }
             m_url_info.release(url);
             return ret;
         }
@@ -309,6 +321,7 @@ public:
     }
 
     virtual int setAccelerateAddress(const char* addr = "") override {
+        std::lock_guard<std::mutex> lock(m_accel_mtx);
         if (m_accelerate.compare(addr) != 0) {
             m_accelerate = estring(addr);
             m_accelerator_probe_failures.clear();
@@ -348,6 +361,7 @@ public:
 
 protected:
     PasswordCB m_callback;
+    std::mutex m_accel_mtx;
     estring m_accelerate;
     estring m_caFile;
     estring m_useragent;
