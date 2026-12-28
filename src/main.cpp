@@ -601,7 +601,10 @@ void sigint_handler(int signal = SIGINT) {
 
 int main(int argc, char **argv) {
     mallopt(M_TRIM_THRESHOLD, 128 * 1024);
-    prctl(PR_SET_THP_DISABLE, 1);
+    // prctl is variadic and the kernel rejects non-zero arg3..arg5 with EINVAL.
+    if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
+        LOG_WARN("failed to disable THP, memory usage may increase: `", ERRNO(errno));
+    }
 
     const char *config_path = argc > 1 ? argv[1] : "/etc/overlaybd/overlaybd.json";
     ImageConfigNS::GlobalConfig conf;
