@@ -13,7 +13,7 @@ endif()
 FetchContent_Declare(
   photon
   GIT_REPOSITORY https://github.com/alibaba/PhotonLibOS.git
-  GIT_TAG 35060ef95c3c61ed0fd5e4b6c03b9ebadba1c145
+  GIT_TAG 60e7d3859a8bea7e12f9561418619938c03ca4d6
 )
 
 if(BUILD_TESTING)

@@ -310,7 +310,7 @@ TEST_F(ZFileTest, legacy_crc32c) {
         iota(buf, buf + max_size, uint8_t{1});
         for (const auto &c : cases) {
             SCOPED_TRACE(::testing::Message() << "offset=" << offset << " size=" << c.size);
-            EXPECT_EQ(c.metadata, zfile_crc32c(buf, c.size));
+            EXPECT_EQ(c.metadata, crc32c(buf, c.size));
             EXPECT_EQ(c.block, crc32c_salt(buf, c.size));
             EXPECT_EQ(c.metadata, crc32c_sw(buf, c.size, 0));
             EXPECT_EQ(c.block, crc32c_sw(buf, c.size, NOI_WELL_KNOWN_PRIME));
@@ -513,7 +513,7 @@ TEST_F(ZFileTest, index_compression_rejects_bad_metadata_and_payload) {
                 auto ht = (CompressionFile::HeaderTrailer *)data;
                 mutate(*ht);
                 ht->digest = 0;
-                ht->digest = zfile_crc32c(data, sizeof(data));
+                ht->digest = crc32c(data, sizeof(data));
                 ASSERT_EQ(dst->pwrite(data, sizeof(data), metadata_offset), 512);
                 EXPECT_FALSE(load_jump_table(dst.get(), nullptr, table));
             };
@@ -539,7 +539,7 @@ TEST_F(ZFileTest, index_compression_rejects_bad_metadata_and_payload) {
             reject_metadata("wrong index checksum", [](auto &ht) { ht.index_crc ^= 1; });
             reject_metadata("truncated codec stream with valid CRC", [&](auto &ht) {
                 ht.index_size = 1;
-                ht.index_crc = zfile_crc32c(&first_byte, 1);
+                ht.index_crc = crc32c(&first_byte, 1);
             });
 
             // Metadata integrity must be checked before using any changed fields.
@@ -583,7 +583,7 @@ TEST_F(ZFileTest, index_compression_rejects_inconsistent_raw_index) {
         // The file claims two blocks but the raw index contains only one entry.
         ht->original_file_size = 8192;
         ht->digest = 0;
-        ht->digest = zfile_crc32c(metadata, sizeof(metadata));
+        ht->digest = crc32c(metadata, sizeof(metadata));
         ASSERT_EQ(dst->pwrite(metadata, sizeof(metadata), metadata_offset), 512);
         EXPECT_FALSE(load_jump_table(dst.get(), nullptr, table));
     }
