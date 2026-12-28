@@ -1,8 +1,7 @@
 # CRC32C
 
-ZFile uses Photon's CRC32C implementation for metadata and data blocks.
-It uses the hardware implementation when the CPU supports both CRC32C and
-carry-less multiplication, and Photon's software implementation otherwise.
+Photon selects the CRC32C implementation at runtime. ZFile uses a seed of
+`0` for metadata and `100007` for compressed data blocks.
 
 # Compression
 
