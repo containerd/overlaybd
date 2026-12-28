@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
                  "Use --no-extract-rootfs to convert entire disk.");
 
     app.add_flag("--verbose", verbose, "output debug info")->default_val(false);
-    app.add_option("--service_config_path", config_path, "overlaybd image service config path")->type_name("FILEPATH")->check(CLI::ExistingFile)->default_val("/etc/overlaybd/overlaybd.json");
+    app.add_option("--service_config_path", config_path, "overlaybd image service config path")->type_name("FILEPATH")->default_val("/etc/overlaybd/overlaybd.json")->check(CLI::ExistingFile);
     app.add_option("--gz_index_path", gz_index_path, "build gzip index if layer is gzip, only used with turboOCIv1")->type_name("FILEPATH");
     app.add_option("--checksum", sha256_checksum, "sha256 checksum for origin uncompressed data");
     app.add_option("input_path", input_path, "input OCIv1 tar layer path")->type_name("FILEPATH")->check(CLI::ExistingFile)->required();

@@ -40,6 +40,8 @@ static std::string COMMIT_FILE_NAME = "overlaybd.commit";
 static std::string SEALED_FILE_NAME = "overlaybd.sealed";
 static std::string LEGACY_COMMIT_FILE_NAME = ".commit";
 
+struct UpperCreateOpts;
+
 class ImageFile : public photon::fs::ForwardFile {
 public:
     ImageFile(ImageConfigNS::ImageConfig &_conf, ImageService &is, const std::string &dev_id, const char *_config_path)
@@ -161,7 +163,8 @@ private:
     int init_image_file();
     template<typename...Ts> void set_failed(const Ts&...xs);
     LSMT::IFileRO *open_lowers(std::vector<ImageConfigNS::LayerConfig> &, bool &);
-    LSMT::IFileRW *open_upper(ImageConfigNS::UpperConfig &);
+    LSMT::IFileRW *open_upper(ImageConfigNS::UpperConfig &,
+                              const UpperCreateOpts *create_opts = nullptr);
 
     // discards an uncommitted snapshot, must run before any layer is opened
     int recover_pending_snapshot();

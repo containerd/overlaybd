@@ -106,9 +106,10 @@ char *TarCore::get_pathname() {
      * dumps) use the POSIX prefix field for many other things, such as
      * mtime and ctime. New-style GNU headers don't, but also don't use the
      * POSIX prefix field. Thus, only honor the prefix field if the archive
-     * is actually a POSIX archive. This is the same logic as GNU tar uses.
+     * is actually a POSIX archive: full 6-byte magic "ustar\0", the same
+     * check GNU tar's decode_header() uses.
      */
-    if (strncmp(header.magic, TMAGIC, TMAGLEN - 1) != 0 || header.prefix[0] == '\0') {
+    if (memcmp(header.magic, TMAGIC, TMAGLEN) != 0 || header.prefix[0] == '\0') {
         snprintf(th_pathname, MAXPATHLEN, "%.100s", header.name);
     } else {
         snprintf(th_pathname, MAXPATHLEN, "%.155s/%.100s", header.prefix, header.name);
@@ -163,7 +164,7 @@ int TarCore::read_header_internal(photon::fs::IFile *dump) {
 
         /* verify magic and version */
         if (BIT_ISSET(options, TAR_CHECK_MAGIC) &&
-            strncmp(header.magic, TMAGIC, TMAGLEN - 1) != 0) {
+            memcmp(header.magic, TMAGIC, TMAGLEN) != 0) {
             LOG_ERROR("failed check magic");
             return -2;
         }

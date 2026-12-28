@@ -682,6 +682,32 @@ TEST_F(TarTest, layer_names_rooted) {
     check_layer_names("/");
 }
 
+// get_pathname() must only honor the prefix field for a genuine POSIX ustar
+// header. Old-GNU headers reuse the same bytes for atime/ctime, so an
+// old-GNU header whose atime happens to look like a path prefix must still
+// resolve to the plain name, matching GNU tar and Go's archive/tar.
+TEST(TarHeaderMagicTest, old_gnu_header_ignores_atime_as_prefix) {
+    TarCore core(nullptr, 0);
+    memset(&core.header, 0, sizeof(core.header));
+    strcpy(core.header.name, "run.sh");
+    memcpy(core.header.magic, "ustar ", 6); // old-GNU magic: byte 5 is a space, not NUL
+    memcpy(core.header.version, " \0", 2);  // old-GNU version
+    strcpy(core.header.prefix, "123");      // really the atime field; happens to look like a prefix
+
+    EXPECT_STREQ("run.sh", core.get_pathname());
+}
+
+TEST(TarHeaderMagicTest, posix_header_honors_prefix) {
+    TarCore core(nullptr, 0);
+    memset(&core.header, 0, sizeof(core.header));
+    strcpy(core.header.name, "run.sh");
+    memcpy(core.header.magic, TMAGIC, TMAGLEN);
+    memcpy(core.header.version, TVERSION, TVERSLEN);
+    strcpy(core.header.prefix, "123");
+
+    EXPECT_STREQ("123/run.sh", core.get_pathname());
+}
+
 TEST_F(TarTest, untar_keeps_symlink_targets) {
     // Symlink targets are opaque strings: `readlink` must return them byte
     // for byte, whether the target is in the ustar header, a GNU long link,
@@ -732,6 +758,46 @@ TEST_F(TarTest, untar_keeps_symlink_targets) {
         ASSERT_EQ(0, target->lstat("hardlink", &hardlink_stat));
         EXPECT_EQ(file_stat.st_ino, hardlink_stat.st_ino) << format;
     }
+}
+
+TEST_F(TarTest, untar_preserves_and_resolves_ext4_symlink) {
+    const std::string tarname = "ext4_symlink.tar";
+    const std::string imgname = "ext4_symlink.img";
+    const std::string link_target = "///d//./";
+    filelist.push_back(tarname);
+    filelist.push_back(imgname);
+    {
+        TarBuilder tb(fs, tarname, "");
+        ASSERT_TRUE(tb.ok());
+        tb.add_dir("d");
+        tb.add_file("d/child", "payload");
+        tb.add_symlink("alias", link_target);
+    }
+
+    auto imgfile = fs->open(imgname.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    ASSERT_NE(nullptr, imgfile);
+    DEFER(delete imgfile);
+    ASSERT_EQ(0, imgfile->ftruncate(IMAGE_SIZE));
+    ASSERT_EQ(0, make_extfs(imgfile));
+    auto target = new_extfs(imgfile, false);
+    ASSERT_NE(nullptr, target);
+    DEFER(delete target);
+
+    auto tarf = fs->open(tarname.c_str(), O_RDONLY);
+    ASSERT_NE(nullptr, tarf);
+    DEFER(delete tarf);
+    UnTar tar(tarf, target, 0, 4096);
+    ASSERT_EQ(0, tar.extract_all());
+
+    char buf[64] = {};
+    auto len_with_nul = target->readlink("/alias", buf, sizeof(buf));
+    ASSERT_EQ(static_cast<ssize_t>(link_target.size() + 1), len_with_nul);
+    EXPECT_EQ(link_target, std::string(buf, len_with_nul - 1));
+
+    struct stat direct, via_symlink;
+    ASSERT_EQ(0, target->stat("/d/child", &direct));
+    ASSERT_EQ(0, target->stat("/alias/child", &via_symlink));
+    EXPECT_EQ(direct.st_ino, via_symlink.st_ino);
 }
 
 TEST(CleanNameTest, clean_name) {
@@ -817,8 +883,5 @@ int main(int argc, char **argv) {
     photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_DEFAULT);
     set_log_output_level(1);
 
-    auto ret = RUN_ALL_TESTS();
-    (void)ret;
-
-    return 0;
+    return RUN_ALL_TESTS();
 }

@@ -577,10 +577,22 @@ ImageFile *ImageService::create_image_file(const char *config_path, const std::s
     if (!cfg.ParseJSON(config_path)) {
         LOG_ERROR_RETURN(0, nullptr, "error parse image config");
     }
+    if (!cfg.IsObject()) {
+        LOG_ERROR_RETURN(EINVAL, nullptr, "invalid image config: `", config_path);
+    }
 
-    if (!cfg.HasMember("download") && !defaultDlCfg.IsNull() &&
+    if (!cfg.HasMember("download") && defaultDlCfg.IsObject() &&
         defaultDlCfg.HasMember("download")) {
         cfg.AddMember("download", defaultDlCfg["download"], cfg.GetAllocator());
+    }
+
+    if (!cfg.is_valid()) {
+        if (cfg.HasMember("resultFile") && cfg["resultFile"].IsString()) {
+            std::string resFile = cfg["resultFile"].GetString();
+            std::string data = "failed:invalid image config";
+            set_result_file(resFile, data);
+        }
+        LOG_ERROR_RETURN(EINVAL, nullptr, "invalid image config: `", config_path);
     }
 
     if (enable_acceleration()) {
@@ -591,11 +603,14 @@ ImageFile *ImageService::create_image_file(const char *config_path, const std::s
     }
 
     auto resFile = cfg.resultFile();
+    errno = 0;
     ImageFile *ret = new ImageFile(cfg, *this, dev_id, config_path);
     if (ret->m_status <= 0) {
+        int saved_errno = errno;
         std::string data = "failed:" + ret->m_exception;
         set_result_file(resFile, data);
         delete ret;
+        errno = saved_errno;
         return NULL;
     }
     std::string data = "success";
