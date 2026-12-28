@@ -83,7 +83,7 @@ as described above, with only the following differences:
 | tag | Data location | moffset |
 | :---: | :--- | :--- |
 |  0  | this blob's data section, as usual | offset in this blob (in unit of 512-byte sector) |
-|  1  | the target file | offset in the target file (in unit of 512-byte sector) |
+|  1  | the target file | offset in the target file's content, i.e. the decompressed stream if the target is gzipped (in unit of 512-byte sector) |
 
 - Ranges stored in the target file occupy no space in the data section of the layer blob.
 - Adjacent entries are merged only if they have the same `tag`.
