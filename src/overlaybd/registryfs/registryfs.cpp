@@ -19,6 +19,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -130,9 +131,14 @@ public:
         if (actual_info->mode == UrlMode::Redirect)
             actual_url = actual_info->info.data();
         //use p2p proxy
+        estring accelerate;
+        {
+            std::lock_guard<std::mutex> lock(m_accel_mtx);
+            accelerate = m_accelerate;
+        }
         estring accelerate_url;
-        if (m_accelerate.size() > 0) {
-            accelerate_url = estring().appends(m_accelerate, "/", estring(actual_url));
+        if (accelerate.size() > 0) {
+            accelerate_url = estring().appends(accelerate, "/", estring(actual_url));
             actual_url = accelerate_url.data();
             LOG_DEBUG("p2p_url: `", actual_url);
         }
@@ -256,7 +262,10 @@ public:
     }
 
     virtual int setAccelerateAddress(const char* addr = "") override {
-        m_accelerate = estring(addr);
+        std::lock_guard<std::mutex> lock(m_accel_mtx);
+        if (m_accelerate.compare(addr) != 0) {
+            m_accelerate = estring(addr);
+        }
         return 0;
     }
 
@@ -264,6 +273,7 @@ protected:
     using CURLPool = IdentityPool<photon::net::cURL, 4>;
     CURLPool m_curl_pool;
     PasswordCB m_callback;
+    std::mutex m_accel_mtx;
     estring m_accelerate;
     estring m_caFile;
     uint64_t m_timeout;

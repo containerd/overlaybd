@@ -17,6 +17,7 @@
 #include "ublk_device.h"
 
 #include <photon/common/alog.h>
+#include <ublk_cmd.h>
 
 #include <cerrno>
 #include <cstdio>
@@ -196,9 +197,10 @@ static int cmd_list() {
                 continue;
             pid_t pid = info.owner_pid;
             bool alive = pid > 0 && kill(pid, 0) == 0;
-            const char *status = !alive              ? "ORPHAN"
-                                 : pid_is_ublkd(pid) ? "[ublkd-managed]"
-                                                     : "running";
+            const char *status = (info.state == UBLK_S_DEV_QUIESCED) ? "QUIESCED"
+                                 : !alive                            ? "ORPHAN"
+                                 : pid_is_ublkd(pid)                 ? "[ublkd-managed]"
+                                                                     : "running";
             // best effort: show the image config from the owner's cmdline
             std::string cmdline;
             if (alive) {

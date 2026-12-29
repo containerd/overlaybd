@@ -68,6 +68,27 @@ struct UblkdResizeRequest {
 int ublkd_parse_resize(const std::string &body, UblkdResizeRequest &req,
                        std::string &err);
 
+struct UblkdRecoverRequest {
+    int dev_id = -1;
+    std::string config;             // image config path, required
+    std::string mode = "exclusive"; // "exclusive" (default) | "shared"
+    int refcount = 1;               // >= 1 (must be 1 when exclusive)
+    int timeout_sec = 0;            // 0 = use daemon default --recovery-timeout
+};
+
+// parse POST /v1/recover body; 0 = ok, -1 = malformed
+int ublkd_parse_recover(const std::string &body, UblkdRecoverRequest &req,
+                        std::string &err);
+
+struct UblkdShutdownRequest {
+    bool has_detach = false;
+    bool detach = false;
+};
+
+// parse optional POST /v1/shutdown body ({} or {"detach":bool}); 0 = ok, -1 = malformed
+int ublkd_parse_shutdown(const std::string &body, UblkdShutdownRequest &req,
+                         std::string &err);
+
 // response builders (single-line JSON)
 std::string ublkd_msg_ok();                                       // {"ok":true}
 std::string ublkd_msg_error(const std::string &error);            // {"ok":false,...}
@@ -78,7 +99,8 @@ std::string ublkd_msg_acquired(int dev_id, const std::string &path,
 // release success: {"ok":true,"refcount":n} (0 = device was torn down)
 std::string ublkd_msg_released(int refcount);
 std::string ublkd_msg_list(const std::vector<UblkdDeviceInfo> &devices);
-std::string ublkd_msg_ping(const std::string &version);
+std::string ublkd_msg_ping(const std::string &version,
+                           const std::string &recovery = "off");
 // GET /v1/pool: warm pool state; low == 0 means pooling is disabled
 std::string ublkd_msg_pool(int low, int high, int idle, uint64_t size_gb,
                            uint64_t hits, uint64_t misses);
