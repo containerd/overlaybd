@@ -911,7 +911,7 @@ LSMT::IFileRW *ImageFile::open_upper(ImageConfigNS::UpperConfig &upper,
                 LOG_ERROR("open(`,flags), `:`", upper.gzipIndex(), errno, strerror(errno));
                 goto ERROR_EXIT;
             }
-            target_file = new_gzfile(target_file, gzip_index);
+            target_file = new_gzfile(target_file, gzip_index, true);
         }
         ret = LSMT::open_warpfile_rw(idx_file, data_file, target_file, true);
         if (!ret) {
@@ -938,6 +938,7 @@ ERROR_EXIT: {
     int saved_errno = errno;
     delete data_file;
     delete idx_file;
+    delete target_file;
     delete ret;
     errno = saved_errno;
     return NULL;

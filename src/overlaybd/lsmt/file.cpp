@@ -2277,15 +2277,15 @@ IFileRW *create_warpfile(WarpFileArgs &args, bool ownership) {
 
 IFileRW *open_warpfile_rw(IFile *findex, IFile *fsmeta_file, IFile *target_file, bool ownership) {
     // TODO empty fsmeta or remoteData
-    auto rst = new LSMTWarpFile;
-    rst->m_files.resize(2);
     LSMT::HeaderTrailer ht;
     auto p = do_load_index(findex, &ht, false, true);
+    if (!p)
+        LOG_ERROR_RETURN(EIO, nullptr, "failed to load index from file.");
+    DEFER(delete[] p);
     auto pi = create_memory_index0(p, ht.index_size, 0, -1);
-    if (!pi) {
-        delete[] p;
+    if (!pi)
         LOG_ERROR_RETURN(0, nullptr, "failed to create memory index!");
-    }
+    auto rst = new LSMTWarpFile;
     rst->m_index = pi;
     rst->m_log = IndexLog::open(findex, ownership);
     if (!rst->m_log) {
