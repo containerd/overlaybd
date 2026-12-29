@@ -2392,7 +2392,7 @@ SegmentMapping *copy_lsmt_index(IFile *file, HeaderTrailer &ht) {
     UUID uu;
     ((IFileRO *)file)->get_uuid(uu);
     ht.set_uuid(uu);
-    auto p = new SegmentMapping[nbytes];
+    auto p = new SegmentMapping[n];
     memcpy(p, lsmtfile->index()->buffer(), nbytes);
     return p;
 }
