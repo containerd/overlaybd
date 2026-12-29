@@ -2311,6 +2311,55 @@ TEST_F(WarpFileTest, compact_page_offsets) {
     check_compact_layout(rw.get(), dest.get(), true, "/tmp/" + layer_name.back());
 }
 
+TEST_F(WarpFileTest, commit_remote_only) {
+    CleanUp();
+    log_output_level = FLAGS_log_level;
+    auto file = create_warpfile_rw(ut_io_engine);
+    ALIGNED_MEM4K(buf, 1 << 20)
+    auto vsize = FLAGS_vsize << 20;
+    for (int i = 0; i < 8; ++i) {
+        off_t offset = 0;
+        off_t length = gen_write_data(buf, vsize, 128 * 1024, offset);
+        RemoteMapping lba;
+        lba.count = length;
+        lba.offset = offset;
+        lba.roffset = offset;
+        EXPECT_EQ(file->ioctl(IFileRW::RemoteData, lba), (int)length);
+        fcheck->pwrite(buf, length, offset);
+    }
+    auto fcommit = create_commit_warpfile(file);
+    verify_file(fcommit);
+    fcheck = nullptr; // delete by warpfile.
+    delete fcommit;
+}
+
+TEST_F(WarpFileTest, commit_stacked_reopen) {
+    CleanUp();
+    log_output_level = FLAGS_log_level;
+    for (int i = 0; i < FLAGS_layers; ++i)
+        files[i] = create_commit_warpfile(ut_io_engine);
+    auto lower = open_files_ro(files, FLAGS_layers);
+    verify_file(lower);
+    auto upper = create_warpfile_rw(ut_io_engine);
+    auto stacked = stack_files(upper, lower, false, true);
+    ASSERT_NE(nullptr, stacked);
+    randwrite_warpfile(stacked, FLAGS_nwrites);
+    verify_file(stacked);
+    delete upper;
+    // reopen the upper on its own, as the image service does after a restart
+    auto fmeta = lfs->open(data_name.back().c_str(), O_RDONLY, S_IRWXU);
+    auto findex = lfs->open(idx_name.back().c_str(), O_RDONLY, S_IRWXU);
+    upper = open_warpfile_rw(findex, fmeta, fcheck, false);
+    ASSERT_NE(nullptr, upper);
+    files[FLAGS_layers] = create_commit_warpfile(upper);
+    delete lower;
+    auto merged = open_files_ro(files, FLAGS_layers + 1);
+    verify_file(merged);
+    fcheck = nullptr; // delete by warpfile.
+    delete merged;
+    delete stacked;
+}
+
 TEST_F(WarpFileTest, large_lba) {
     CleanUp();
     log_output_level = FLAGS_log_level;

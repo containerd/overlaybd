@@ -1961,7 +1961,7 @@ static HeaderTrailer *verify_ht(IFile *file, char *buf, bool is_trailer, ssize_t
 }
 
 static SegmentMapping *do_load_index(IFile *file, HeaderTrailer *pheader_trailer, bool trailer,
-                                     uint8_t warp_file_tag = 0) {
+                                     bool keep_tag = false) {
 
     ALIGNED_MEM(buf, HeaderTrailer::SPACE, ALIGNMENT4K);
     auto pht = verify_ht(file, buf);
@@ -2009,27 +2009,23 @@ static SegmentMapping *do_load_index(IFile *file, HeaderTrailer *pheader_trailer
     }
 
     size_t index_size = 0;
-    uint8_t min_tag = 255;
+    uint8_t min_tag = 255, max_tag = 0;
     for (size_t i = 0; i < pht->index_size; ++i) {
         if (ibuf[i].offset != SegmentMapping::INVALID_OFFSET) {
             ibuf[index_size] = ibuf[i];
-            ibuf[index_size].tag = (warp_file_tag ? ibuf[i].tag : 0);
-            if (min_tag > ibuf[index_size].tag)
-                min_tag = ibuf[index_size].tag;
+            ibuf[index_size].tag = (keep_tag ? ibuf[i].tag : 0);
+            if (keep_tag) {
+                min_tag = min(min_tag, ibuf[i].tag);
+                max_tag = max(max_tag, ibuf[i].tag);
+            }
             index_size++;
         }
     }
-    if (warp_file_tag) {
-        LOG_INFO("rebuild index tag for LSMTWarpFile.");
-        for (size_t i = 0; i < index_size; i++) {
-            if (warp_file_tag == 1) /* only fsmeta */
-                ibuf[i].tag = (uint8_t)SegmentType::fsMeta;
-            if (warp_file_tag == 2) /* only remote data */
-                ibuf[i].tag = (uint8_t)SegmentType::remoteData;
-            if (warp_file_tag == 3) /* only remote data */
-                ibuf[i].tag -= min_tag;
-            LOG_DEBUG("`", ibuf[i]);
-        }
+    // A WarpFile upper that was stacked over lower layers (stack_files()) logs its
+    // tags relative to its m_rw_tag; re-base them to SegmentType (0/1).
+    if (max_tag > 1) {
+        for (size_t i = 0; i < index_size; i++)
+            ibuf[i].tag -= min_tag;
     }
     pht->index_size = index_size;
     if (pheader_trailer)
@@ -2284,7 +2280,7 @@ IFileRW *open_warpfile_rw(IFile *findex, IFile *fsmeta_file, IFile *target_file,
     auto rst = new LSMTWarpFile;
     rst->m_files.resize(2);
     LSMT::HeaderTrailer ht;
-    auto p = do_load_index(findex, &ht, false, 3);
+    auto p = do_load_index(findex, &ht, false, true);
     auto pi = create_memory_index0(p, ht.index_size, 0, -1);
     if (!pi) {
         delete[] p;
@@ -2312,7 +2308,7 @@ IFileRO *open_warpfile_ro(IFile *warpfile, IFile *target_file, bool ownership) {
         return nullptr;
     }
     HeaderTrailer ht;
-    auto p = do_load_index(warpfile, &ht, true, 3);
+    auto p = do_load_index(warpfile, &ht, true, true);
     if (!p)
         LOG_ERROR_RETURN(EIO, nullptr, "failed to load index from file.");
     auto pi = create_memory_index(p, ht.index_size, 0, -1);
