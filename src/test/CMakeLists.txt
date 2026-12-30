@@ -55,6 +55,11 @@ add_test(
     COMMAND ${EXECUTABLE_OUTPUT_PATH}/trace_test --gtest_filter=BinaryTraceTest.*
 )
 
+add_test(
+    NAME overlaybd_create_test
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/overlaybd_create_test.sh $<TARGET_FILE:overlaybd-create>
+)
+
 if (NOT ORIGIN_EXT2FS)
     set_source_files_properties(
         ${E2FS_RESIZE_DIR}/resize2fs.o

@@ -1045,6 +1045,11 @@ SUCCESS_EXIT:
             set_failed("image size is not 4K aligned");
             return -1;
         }
+        if (st.st_size == 0) {
+            LOG_WARN("image ` opened with virtual size 0: upper layer vsize is 0 and no lower "
+                     "layer provides one",
+                     config_path);
+        }
     }
     if (conf.download().enable() && !record_no_download) {
         start_bk_dl_thread();
