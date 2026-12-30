@@ -2686,6 +2686,201 @@ TEST_F(HybridFileTest, append_only_rejected) {
     delete file;
 }
 
+namespace {
+
+// Creates a sealed append layer with the requested virtual size and one block
+// of data. It is used as a committed lower layer whose vsize an upper inherits.
+IFile *create_sealed_test_layer(IFileSystem *lfs, const std::string &data,
+                                const std::string &index, uint64_t layer_vsize) {
+    auto fdata = lfs->open(data.c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+    auto findex = lfs->open(index.c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+    if (!fdata || !findex) {
+        delete fdata;
+        delete findex;
+        return nullptr;
+    }
+    LayerInfo args(fdata, findex);
+    args.rw_type = RWType::Append;
+    args.virtual_size = layer_vsize;
+    auto rw = ::create_file_rw(args, true);
+    if (!rw) {
+        delete fdata;
+        delete findex;
+        return nullptr;
+    }
+    if (layer_vsize > 0) {
+        ALIGNED_MEM4K(blk, ALIGNMENT4K)
+        memset(blk, 0x5a, ALIGNMENT4K);
+        if (rw->pwrite(blk, ALIGNMENT4K, 0) != (ssize_t)ALIGNMENT4K) {
+            delete rw;
+            return nullptr;
+        }
+    }
+    if (rw->close_seal() != 0) {
+        delete rw;
+        return nullptr;
+    }
+    delete rw;
+    return lfs->open(data.c_str(), O_RDONLY);
+}
+
+// Creates a writable LSMT layer with virtual size 0, closes it, and reopens it
+// the way the daemon does before stacking it over lower layers.
+IFileRW *create_reopened_zero_vsize_layer(IFileSystem *lfs, const std::string &data,
+                                          const std::string &index, RWType rw_type) {
+    auto fdata = lfs->open(data.c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+    auto findex = lfs->open(index.c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+    if (!fdata || !findex) {
+        delete fdata;
+        delete findex;
+        return nullptr;
+    }
+    LayerInfo args(fdata, findex);
+    args.rw_type = rw_type;
+    args.virtual_size = 0;
+    auto created = ::create_file_rw(args, true);
+    if (!created) {
+        delete fdata;
+        delete findex;
+        return nullptr;
+    }
+    delete created;
+    auto rfdata = lfs->open(data.c_str(), O_RDWR, S_IRWXU);
+    auto rfindex = lfs->open(index.c_str(), O_RDWR, S_IRWXU);
+    if (!rfdata || !rfindex) {
+        delete rfdata;
+        delete rfindex;
+        return nullptr;
+    }
+    auto reopened = LSMT::open_file_rw(rfdata, rfindex, true);
+    if (!reopened) {
+        delete rfdata;
+        delete rfindex;
+    }
+    return reopened;
+}
+
+// Creates a WarpFile writable layer with virtual size 0, closes it, and
+// reopens it like ImageFile::open_upper does.
+IFileRW *create_reopened_zero_vsize_warpfile(IFileSystem *lfs, const std::string &data,
+                                             const std::string &index,
+                                             const std::string &target) {
+    auto fsmeta = lfs->open(data.c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+    auto findex = lfs->open(index.c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+    auto ftarget = lfs->open(target.c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+    if (!fsmeta || !findex || !ftarget) {
+        delete fsmeta;
+        delete findex;
+        delete ftarget;
+        return nullptr;
+    }
+    WarpFileArgs args(findex, fsmeta, ftarget);
+    args.virtual_size = 0;
+    auto created = ::create_warpfile(args, false);
+    bool created_ok = created != nullptr;
+    delete created;
+    delete fsmeta;
+    delete findex;
+    delete ftarget;
+    if (!created_ok)
+        return nullptr;
+    fsmeta = lfs->open(data.c_str(), O_RDWR, S_IRWXU);
+    findex = lfs->open(index.c_str(), O_RDWR, S_IRWXU);
+    ftarget = lfs->open(target.c_str(), O_RDWR, S_IRWXU);
+    if (!fsmeta || !findex || !ftarget) {
+        delete fsmeta;
+        delete findex;
+        delete ftarget;
+        return nullptr;
+    }
+    auto reopened = LSMT::open_warpfile_rw(findex, fsmeta, ftarget, true);
+    if (!reopened) {
+        delete fsmeta;
+        delete findex;
+        delete ftarget;
+    }
+    return reopened;
+}
+
+} // namespace
+
+TEST_F(FileTest3, stack_inherits_topmost_lower_vsize) {
+    const uint64_t BOTTOM_VSIZE = 64ULL << 20;
+    const uint64_t TOP_VSIZE = 128ULL << 30;
+
+    for (auto type : {RWType::Append, RWType::Sparse, RWType::Hybrid}) {
+        name_next_layer();
+        auto bottom =
+            create_sealed_test_layer(lfs, data_name.back(), idx_name.back(), BOTTOM_VSIZE);
+        ASSERT_NE(nullptr, bottom);
+        name_next_layer();
+        auto top = create_sealed_test_layer(lfs, data_name.back(), idx_name.back(), TOP_VSIZE);
+        ASSERT_NE(nullptr, top);
+        IFile *lower_layers[] = {bottom, top};
+        auto lower = open_files_ro(lower_layers, LEN(lower_layers), true);
+        ASSERT_NE(nullptr, lower) << "rw_type: " << rw_type_name(type);
+
+        name_next_layer();
+        auto upper =
+            create_reopened_zero_vsize_layer(lfs, data_name.back(), idx_name.back(), type);
+        ASSERT_NE(nullptr, upper) << "rw_type: " << rw_type_name(type);
+
+        auto stacked = stack_files(upper, lower, true, false);
+        ASSERT_NE(nullptr, stacked) << "rw_type: " << rw_type_name(type);
+        struct stat st;
+        ASSERT_EQ(0, stacked->fstat(&st));
+        EXPECT_EQ((off_t)TOP_VSIZE, st.st_size) << "rw_type: " << rw_type_name(type);
+
+        check_vsize_boundary(lfs, stacked, TOP_VSIZE, data_name.back(),
+                             type == RWType::Sparse ? std::string() : idx_name.back(), false);
+        delete stacked;
+    }
+}
+
+TEST_F(WarpFileTest, stack_inherits_topmost_lower_vsize) {
+    const uint64_t BOTTOM_VSIZE = 64ULL << 20;
+    const uint64_t TOP_VSIZE = 128ULL << 30;
+
+    name_next_layer();
+    auto bottom = create_sealed_test_layer(lfs, data_name.back(), idx_name.back(), BOTTOM_VSIZE);
+    ASSERT_NE(nullptr, bottom);
+    name_next_layer();
+    auto top = create_sealed_test_layer(lfs, data_name.back(), idx_name.back(), TOP_VSIZE);
+    ASSERT_NE(nullptr, top);
+    IFile *lower_layers[] = {bottom, top};
+    auto lower = open_files_ro(lower_layers, LEN(lower_layers), true);
+    ASSERT_NE(nullptr, lower);
+
+    name_next_layer();
+    auto upper = create_reopened_zero_vsize_warpfile(lfs, data_name.back(), idx_name.back(),
+                                                     layer_name.back());
+    ASSERT_NE(nullptr, upper);
+
+    auto stacked = stack_files(upper, lower, true, false);
+    ASSERT_NE(nullptr, stacked);
+    struct stat st;
+    ASSERT_EQ(0, stacked->fstat(&st));
+    EXPECT_EQ((off_t)TOP_VSIZE, st.st_size);
+
+    check_vsize_boundary(lfs, stacked, TOP_VSIZE, data_name.back(), idx_name.back(), false);
+    delete stacked;
+}
+
+TEST_F(FileTest3, open_zero_vsize_layers) {
+    IFile *layers[2];
+    for (int i = 0; i < 2; i++) {
+        name_next_layer();
+        layers[i] = create_sealed_test_layer(lfs, data_name.back(), idx_name.back(), 0);
+        ASSERT_NE(nullptr, layers[i]);
+    }
+    auto lower = open_files_ro(layers, LEN(layers), true);
+    ASSERT_NE(nullptr, lower);
+    struct stat st;
+    ASSERT_EQ(0, lower->fstat(&st));
+    EXPECT_EQ(0, st.st_size);
+    delete lower;
+}
+
 int main(int argc, char **argv) {
 
     auto seed = 154574045;

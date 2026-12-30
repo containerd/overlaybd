@@ -1782,6 +1782,18 @@ public:
     LSMTWarpFile() {
         m_filetype = LSMTFileType::WarpFile;
     }
+    int update_vsize(size_t vsize) override {
+        LOG_INFO("update vsize for LSMTWarpFile ", VALUE(vsize));
+        m_vsize = vsize;
+        if (m_log && update_header_vsize(m_log->file(), vsize) < 0) {
+            LOG_ERROR_RETURN(0, -1, "failed to update index vsize");
+        }
+        auto fsmeta = m_files[m_rw_tag + (uint8_t)SegmentType::fsMeta];
+        if (fsmeta && fsmeta->ftruncate(vsize) != 0) {
+            LOG_ERRNO_RETURN(0, -1, "failed to truncate fs meta file");
+        }
+        return 0;
+    }
     ~LSMTWarpFile() {
         if (m_file_ownership) {
             delete m_target_file;
@@ -2458,6 +2470,7 @@ static IMemoryIndex *load_merge_index(vector<IFile *> &files, vector<UUID> &uuid
         uuid[i].parse(job->ht.uuid);
     }
     assert(tm.jobs.back().i == files.size() - 1);
+    vsize = 0;
     for (auto it = tm.jobs.rbegin(); it != tm.jobs.rend(); ++it) {
         if ((*it).ht.virtual_size > 0) {
             vsize = (*it).ht.virtual_size;
@@ -2582,15 +2595,14 @@ IFileRW *stack_files(IFileRW *upper_layer, IFileRO *lower_layers, bool ownership
             rst = new LSMTSparseFile;
         }
         rst->m_rw_type = rw_type;
-        // TODO: also for LSMTWarpFile
-        if (u->m_vsize == 0) {
-            if (u->update_vsize(l->m_vsize) < 0) {
-                LOG_ERRNO_RETURN(0, nullptr, "failed to update vsize");
-            }
-        }
     } else {
         rst = new LSMTWarpFile;
         delta++;
+    }
+    if (u->m_vsize == 0) {
+        if (u->update_vsize(l->m_vsize) < 0) {
+            LOG_ERRNO_RETURN(0, nullptr, "failed to update vsize");
+        }
     }
     idx = create_combo_index((IMemoryIndex0 *)u->m_index, l->m_index, l->m_files.size(), ownership);
     rst->m_index = idx;
