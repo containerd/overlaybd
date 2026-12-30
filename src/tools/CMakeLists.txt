@@ -26,6 +26,16 @@ target_include_directories(turboOCI-apply PUBLIC ${PHOTON_INCLUDE_DIR} ${RAPIDJS
 target_link_libraries(turboOCI-apply photon_static overlaybd_lib overlaybd_image_lib)
 set_target_properties(turboOCI-apply PROPERTIES INSTALL_RPATH "/opt/overlaybd/lib")
 
+if(BUILD_TESTING)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(
+        NAME turbooci_apply_config
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/turbooci_apply_config_test.py
+                $<TARGET_FILE:turboOCI-apply>
+                $<TARGET_FILE:overlaybd-create>
+    )
+endif()
+
 add_library(checksum_lib sha256file.cpp)
 target_include_directories(checksum_lib PUBLIC ${PHOTON_INCLUDE_DIR})
 target_link_libraries(checksum_lib photon_static)
