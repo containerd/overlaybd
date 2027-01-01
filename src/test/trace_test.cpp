@@ -7,6 +7,9 @@
 #include <photon/fs/extfs/extfs.h>
 #include <photon/fs/fiemap.h>
 #include <unistd.h>
+#include <algorithm>
+#include <cstddef>
+#include <initializer_list>
 #include <vector>
 #include <gtest/gtest.h>
 #include <string>
@@ -166,6 +169,8 @@ protected:
     void TearDown() override {
         if (!trace_path.empty()) {
             unlink(trace_path.c_str());
+            unlink((trace_path + ".ok").c_str());
+            unlink((trace_path + ".lock").c_str());
         }
         if (!source_path.empty()) {
             unlink(source_path.c_str());
@@ -177,7 +182,7 @@ protected:
         hdr.magic = PrefetcherImpl::TRACE_MAGIC;
         hdr.data_size = records.size() * sizeof(Trace);
         for (const auto &trace : records) {
-            hdr.checksum = crc32::crc32c_extend(&trace, sizeof(trace), hdr.checksum);
+            hdr.checksum = crc32c_extend(&trace, sizeof(trace), hdr.checksum);
         }
         EXPECT_EQ(0, prefetch.m_trace_file->ftruncate(0));
         EXPECT_EQ(0, prefetch.m_trace_file->lseek(0, SEEK_SET));
@@ -189,6 +194,30 @@ protected:
         }
         EXPECT_EQ(0, prefetch.m_trace_file->lseek(0, SEEK_SET));
         return sizeof(hdr) + hdr.data_size;
+    }
+
+    void dump_and_reload(initializer_list<Trace> records, uint32_t expected_checksum) {
+        {
+            PrefetcherImpl recorder(trace_path, 1);
+            ASSERT_EQ(Prefetcher::Mode::Record, recorder.get_mode());
+            for (const auto &r : records) {
+                ASSERT_EQ(0, recorder.record(r.op, r.layer_index, r.count, r.offset));
+            }
+            // The legacy checksum includes the padding after the opcode.
+            for (auto &r : recorder.m_record_array) {
+                auto bytes = reinterpret_cast<uint8_t *>(&r);
+                fill(bytes + sizeof(r.op), bytes + offsetof(Trace, layer_index), 0xa5);
+            }
+        }
+        ASSERT_EQ(0, access((trace_path + ".ok").c_str(), F_OK));
+        auto file = prefetch.m_trace_file;
+        Header hdr = {};
+        ASSERT_EQ(static_cast<ssize_t>(sizeof(hdr)), file->pread(&hdr, sizeof(hdr), 0));
+        EXPECT_EQ(records.size() * sizeof(Trace), hdr.data_size);
+        EXPECT_EQ(expected_checksum, hdr.checksum);
+        struct stat st;
+        ASSERT_EQ(0, file->fstat(&st));
+        ASSERT_EQ(0, prefetch.reload(st.st_size));
     }
 
     void expect_rejected(size_t file_size) {
@@ -368,9 +397,25 @@ TEST_F(BinaryTraceTest, MissingTraceFileFailsReload) {
     expect_rejected(sizeof(Header));
 }
 
+TEST_F(BinaryTraceTest, DumpsAndReplaysLegacyChecksum) {
+    ASSERT_NO_FATAL_FAILURE(dump_and_reload({{Op::READ, 0, 512, 0}, {Op::READ, 0, 4096, 512}},
+                                            0x3624e0bdU));
+    ASSERT_EQ(0, prefetch.replay_worker_thread());
+    const vector<pair<size_t, off_t>> expected = {{512, 0}, {4096, 512}};
+    EXPECT_EQ(expected, source->reads);
+}
+
+TEST_F(BinaryTraceTest, RejectsCorruptPayload) {
+    auto size = write_trace({{Op::READ, 0, 512, 0}, {Op::READ, 0, 4096, 512}});
+    off_t changed_offset = 1024;
+    auto field = sizeof(Header) + sizeof(Trace) + offsetof(Trace, offset);
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(changed_offset)),
+              prefetch.m_trace_file->pwrite(&changed_offset, sizeof(changed_offset), field));
+    expect_rejected(size);
+}
+
 TEST_F(BinaryTraceTest, EmptyTraceIsValid) {
-    auto size = write_trace({});
-    EXPECT_EQ(0, prefetch.reload(size));
+    ASSERT_NO_FATAL_FAILURE(dump_and_reload({}, 0));
     EXPECT_TRUE(prefetch.m_replay_queue.empty());
 }
 
